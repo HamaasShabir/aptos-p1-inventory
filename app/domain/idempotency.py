@@ -18,21 +18,24 @@ def canonical_json(value) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
+def hash_of(request: dict) -> str:
+    return hashlib.sha256(canonical_json(request).encode()).hexdigest()
+
+
 def request_hash(cart_id: str, lines: dict[str, int], ship_to: tuple[float, float]) -> str:
     """lines is {sku: qty}, so the order the client sent them in cannot matter."""
-    request = {
+    return hash_of({
         "cart_id": cart_id,
         "lines": [{"sku": sku, "qty": int(qty)} for sku, qty in sorted(lines.items())],
         # Adding 0.0 turns -0.0 into 0.0.
         "ship_to": {"lat": round(ship_to[0], 6) + 0.0, "lon": round(ship_to[1], 6) + 0.0},
-    }
-    return hashlib.sha256(canonical_json(request).encode()).hexdigest()
+    })
 
 
 async def lookup(pool: asyncpg.Pool, endpoint: str, key: str) -> asyncpg.Record | None:
     """Reads committed rows only, in its own transaction."""
     return await pool.fetchrow(
-        "SELECT request_hash, status, response_code, response_body FROM idempotency_keys"
+        "SELECT request_hash, status, response_code, response_body, resource_id FROM idempotency_keys"
         " WHERE endpoint = $1 AND key = $2",
         endpoint, key,
     )
@@ -60,7 +63,7 @@ async def claim(conn: asyncpg.Connection, endpoint: str, key: str, digest: str) 
 
 async def complete(
     conn: asyncpg.Connection, endpoint: str, key: str,
-    code: int, body: dict, resource_id: uuid.UUID,
+    code: int, body: dict, resource_id: uuid.UUID | None,
 ) -> None:
     """Store the response, in the same transaction as the effects it describes."""
     await conn.execute(

@@ -1,12 +1,14 @@
-"""Seed the database with a scenario. Truncates all data first."""
+"""Seed the database with a scenario. Truncates all data and resets the mock PSP first."""
 import argparse
 import asyncio
 import math
 import random
 
 import asyncpg
+import httpx
 
 DEFAULT_DB_URL = "postgresql://aptos:aptos@127.0.0.1:5433/aptos"
+DEFAULT_PAYMENT_URL = "http://127.0.0.1:9000"
 DEFAULT_SEED = 42
 
 CITY_LAT, CITY_LON = 12.9716, 77.5946  # Bengaluru
@@ -128,13 +130,26 @@ async def seed_db(db_url: str, scenario: str, seed: int = DEFAULT_SEED) -> None:
         print(f"ship-to: lat={SHIP_TO[0]} lon={SHIP_TO[1]}")
 
 
+async def reset_payment_mock(payment_url: str, force_outcome: str | None = None) -> None:
+    """Forget every charge, so the PSP and the wiped database describe the same world."""
+    async with httpx.AsyncClient(base_url=payment_url, timeout=10) as client:
+        response = await client.post("/reset", json={"force_outcome": force_outcome})
+        response.raise_for_status()
+
+
+async def seed_all(db_url: str, payment_url: str, scenario: str, seed: int) -> None:
+    await reset_payment_mock(payment_url)
+    await seed_db(db_url, scenario, seed)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenario", choices=SCENARIOS, required=True)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--db-url", default=DEFAULT_DB_URL)
+    parser.add_argument("--payment-url", default=DEFAULT_PAYMENT_URL)
     args = parser.parse_args()
-    asyncio.run(seed_db(args.db_url, args.scenario, args.seed))
+    asyncio.run(seed_all(args.db_url, args.payment_url, args.scenario, args.seed))
 
 
 if __name__ == "__main__":

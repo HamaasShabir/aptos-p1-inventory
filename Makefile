@@ -4,12 +4,16 @@ SCENARIO ?= flash
 SEED ?= 42
 DB_URL ?= postgresql://aptos:aptos@127.0.0.1:5433/aptos
 TEST_TTL_S := 3
+STRESS_RUNS ?= 10
 COMPOSE_UP := docker compose up -d --build --wait
 PYTEST := DB_URL="$(DB_URL)" "$(VENV)/bin/python" -m pytest
+# Tests need the test-only switches (forced PSP outcomes, CRASH_AT); `make up` leaves them off.
+TEST_ENV := env -u RESERVATION_TTL_S -u DB_POOL_SIZE -u CRASH_AT TEST_MODE=1
+SHORT_TTL_ENV := $(TEST_ENV) RESERVATION_TTL_S=$(TEST_TTL_S)
 
 # All paths are relative and quoted: the folder name contains spaces and "&".
 
-.PHONY: up down reset seed check test test-main test-expiry logs psql
+.PHONY: up down reset seed check test test-main test-expiry stress logs psql
 
 up:
 	$(COMPOSE_UP)
@@ -32,14 +36,27 @@ test: test-main
 	$(MAKE) test-expiry
 
 test-main: $(VENV)/.installed
-	env -u RESERVATION_TTL_S $(COMPOSE_UP)
-	env -u RESERVATION_TTL_S $(PYTEST) -m "not expiry"
+	$(TEST_ENV) $(COMPOSE_UP)
+	$(PYTEST) -m "not expiry"
 
 # The trap restores the default TTL however this ends: pass, fail or Ctrl-C.
 test-expiry: $(VENV)/.installed
-	trap 'env -u RESERVATION_TTL_S $(COMPOSE_UP)' EXIT; trap 'exit 130' INT TERM; \
-	RESERVATION_TTL_S=$(TEST_TTL_S) $(COMPOSE_UP) && \
+	trap '$(TEST_ENV) $(COMPOSE_UP)' EXIT; trap 'exit 130' INT TERM; \
+	$(SHORT_TTL_ENV) $(COMPOSE_UP) && \
 	RESERVATION_TTL_S=$(TEST_TTL_S) $(PYTEST) -m expiry
+
+# Runs the race, contention and sweeper tests (marker "stress") STRESS_RUNS times in a
+# row on each stack, then prints how many runs passed.
+stress: $(VENV)/.installed
+	trap '$(TEST_ENV) $(COMPOSE_UP)' EXIT; trap 'exit 130' INT TERM; \
+	$(TEST_ENV) $(COMPOSE_UP) || exit 1; \
+	main=0; \
+	for run in $$(seq $(STRESS_RUNS)); do $(PYTEST) -q -m "stress and not expiry" && main=$$((main + 1)); done; \
+	$(SHORT_TTL_ENV) $(COMPOSE_UP) || exit 1; \
+	expiry=0; \
+	for run in $$(seq $(STRESS_RUNS)); do RESERVATION_TTL_S=$(TEST_TTL_S) $(PYTEST) -q -m "stress and expiry" && expiry=$$((expiry + 1)); done; \
+	echo "stress: $$main/$(STRESS_RUNS) main runs passed, $$expiry/$(STRESS_RUNS) expiry runs passed"; \
+	test $$main -eq $(STRESS_RUNS) && test $$expiry -eq $(STRESS_RUNS)
 
 logs:
 	docker compose logs -f

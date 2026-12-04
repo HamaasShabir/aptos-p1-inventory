@@ -2,6 +2,8 @@
 import asyncio
 import uuid
 
+import pytest
+
 from harness import invariant_checker
 from tests.conftest import DB_URL
 from tests.helpers import bucket, eventually, events, log_lines, reserve, skus, status_of, warehouses
@@ -14,6 +16,7 @@ async def _held(client, sku: str) -> str:
     return response.json()["reservation_id"]
 
 
+@pytest.mark.stress
 async def test_sweeper_never_releases_in_checkout(client, pool, load):
     await load(warehouses(1), skus("A"), [("A", "N1", 0, 10)])
     reservation = await _held(client, "A")
@@ -26,6 +29,7 @@ async def test_sweeper_never_releases_in_checkout(client, pool, load):
     assert await bucket(pool, "A", "N1") == (8, 2, 0)
 
 
+@pytest.mark.stress
 async def test_one_corrupt_reservation_does_not_stall_expiry(client, pool, load):
     await load(warehouses(1), skus("A", "B", "C"), [(s, "N1", 0, 10) for s in "ABC"])
     corrupt, healthy_b, healthy_c = [await _held(client, sku) for sku in "ABC"]

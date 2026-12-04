@@ -1,4 +1,6 @@
 """Reservation creation and reads."""
+import asyncio
+import random
 import uuid
 from collections.abc import Iterable
 
@@ -8,7 +10,8 @@ from app import config, db
 from app.domain import allocator, idempotency, inventory
 from app.domain.inventory import BucketPick
 
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 5
+JITTER_S = (0.005, 0.025)  # pause between lost races, so retries spread out
 
 
 class LostRace(Exception):
@@ -39,7 +42,9 @@ async def create(
         return idempotency.replay(row, digest)
 
     short_sku = None
-    for _ in range(MAX_ATTEMPTS):
+    for attempt in range(MAX_ATTEMPTS):
+        if attempt > 0:
+            await asyncio.sleep(random.uniform(*JITTER_S))
         snapshot, coords = await inventory.read_snapshot(pool, list(lines))
         allocation = allocator.allocate(list(lines.items()), snapshot, coords, ship_to)
         if allocation.unfilled_sku is not None:

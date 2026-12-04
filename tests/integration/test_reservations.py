@@ -3,7 +3,11 @@ import asyncio
 import uuid
 from collections import Counter
 
+import asyncpg
+import pytest
+
 from harness import datagen
+from tests.conftest import DB_URL
 from tests.helpers import (
     SHIP_TO, bucket, reserve, skus, wait_until_blocked_by, warehouses,
 )
@@ -11,6 +15,7 @@ from tests.helpers import (
 S7 = datagen.north_of_ship_to(-5)
 
 
+@pytest.mark.stress
 async def test_last_unit_has_exactly_one_winner(client, pool, load):
     await load(warehouses(1), skus("A"), [("A", "N1", 0, 1)])
 
@@ -24,6 +29,7 @@ async def test_last_unit_has_exactly_one_winner(client, pool, load):
     assert await bucket(pool, "A", "N1") == (0, 1, 0)
 
 
+@pytest.mark.stress
 async def test_many_concurrent_reserves_never_oversell(client, pool, load):
     await load(warehouses(5), skus("A"), [("A", f"N{i}", 0, 8) for i in range(1, 6)])
 
@@ -117,6 +123,7 @@ async def _start_request_behind_a_locked_bucket(client, pool, load, holder):
     return tx, request
 
 
+@pytest.mark.stress
 async def test_waiter_rechecks_and_retries_when_the_other_tx_commits(client, pool, load):
     async with pool.acquire() as holder:
         tx, request = await _start_request_behind_a_locked_bucket(client, pool, load, holder)
@@ -129,6 +136,7 @@ async def test_waiter_rechecks_and_retries_when_the_other_tx_commits(client, poo
     assert await pool.fetchval("SELECT count(*) FROM idempotency_keys") == 1
 
 
+@pytest.mark.stress
 async def test_waiter_proceeds_when_the_other_tx_rolls_back(client, pool, load):
     async with pool.acquire() as holder:
         tx, request = await _start_request_behind_a_locked_bucket(client, pool, load, holder)
@@ -138,11 +146,13 @@ async def test_waiter_proceeds_when_the_other_tx_rolls_back(client, pool, load):
     assert response.json()["lines"] == [{"sku": "A", "node_id": "N1", "qty": 1}]
 
 
-async def test_three_lost_races_store_a_409(client, pool, load):
-    """The retry cap: a cart is refused after 3 lost races even though N4 still has stock."""
-    await load(warehouses(4), skus("A"), [("A", f"N{i}", 0, 1) for i in range(1, 5)])
+@pytest.mark.stress
+async def test_five_lost_races_store_a_409(client, pool, load):
+    """The retry cap: a cart is refused after 5 lost races even though N6 still has stock."""
+    await load(warehouses(6), skus("A"), [("A", f"N{i}", 0, 1) for i in range(1, 7)])
     key = str(uuid.uuid4())
-    holders = [await pool.acquire() for _ in range(3)]
+    # Own connections, not the pool's: the pool must stay free for wait_until_blocked_by.
+    holders = [await asyncpg.connect(DB_URL) for _ in range(5)]
     try:
         transactions = []
         for i, holder in enumerate(holders, start=1):
@@ -158,9 +168,9 @@ async def test_three_lost_races_store_a_409(client, pool, load):
         response = await request
     finally:
         for holder in holders:
-            await pool.release(holder)
+            await holder.close()
 
     assert response.status_code == 409
-    assert await bucket(pool, "A", "N4") == (1, 0, 0)
+    assert await bucket(pool, "A", "N6") == (1, 0, 0)
     replayed = await reserve(client, key, [("A", 1)], SHIP_TO)
     assert (replayed.status_code, replayed.content) == (409, response.content)

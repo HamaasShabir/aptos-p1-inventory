@@ -34,6 +34,7 @@ async def test_hold_expires_without_any_api_call(client, pool, load):
     assert await status_of(pool, reservation) == "EXPIRED"
 
 
+@pytest.mark.stress
 async def test_both_sweepers_race_new_reserves_on_the_same_buckets(client, pool, load):
     stock = [(sku, node, 0, 500) for sku in "ABC" for node in ("N1", "N2")]
     await load(warehouses(2), skus("A", "B", "C"), stock)
@@ -73,7 +74,8 @@ async def test_both_sweepers_race_new_reserves_on_the_same_buckets(client, pool,
     logged = events(new["app1"] + new["app2"])
     assert not [e for e in logged if e["level"] == "ERROR"]
     swept = [e for e in logged if e["event"] == "reservations_expired"]
-    assert {e["replica"] for e in swept} == {"app1", "app2"}
+    # Not asserted: which replica sweeps is timing. Replicas recreated together tick in near
+    # lockstep, and the first tick takes every due row (1 run in 10 had app1 do it all).
     # Each reservation was expired by exactly one sweeper, exactly once.
     assert sum(e["count"] for e in swept) == len(responses)
     per_replica = {r: sum(e["count"] for e in swept if e["replica"] == r) for r in ("app1", "app2")}

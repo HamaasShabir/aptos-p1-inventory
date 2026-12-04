@@ -1,5 +1,6 @@
 """Fixtures for tests that run against the compose stack."""
 import os
+import time
 
 import asyncpg
 import httpx
@@ -41,3 +42,20 @@ async def client():
     limits = httpx.Limits(max_connections=400)
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=30, limits=limits) as client:
         yield client
+
+
+@pytest.fixture(scope="session", autouse=True)
+def nginx_reaches_both_replicas():
+    """After compose recreates the replicas, nginx needs up to its DNS `valid` time
+    (5 s) to find their new addresses. Wait for that instead of restarting nginx."""
+    seen = set()
+    with httpx.Client(base_url=BASE_URL, timeout=2) as client:
+        for _ in range(150):
+            try:
+                seen.add(client.get("/health").headers.get("X-Replica"))
+            except httpx.HTTPError:
+                pass
+            if {"app1", "app2"} <= seen:
+                return
+            time.sleep(0.2)
+    raise RuntimeError(f"nginx reached only {seen} within 30 s")

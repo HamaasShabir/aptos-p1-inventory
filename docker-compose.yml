@@ -10,6 +10,10 @@ x-app-env: &app-env
   PAYMENT_URL: http://mock_payment:9000
   # No value: passed through from the shell if set, otherwise config.py's default applies.
   RESERVATION_TTL_S:
+  DB_POOL_SIZE:
+  # Test-only switches (README): forced PSP outcomes, forced sell failure, CRASH_AT.
+  TEST_MODE:
+  CRASH_AT:
 
 x-replica: &replica
   <<: *app
@@ -66,19 +70,19 @@ services:
       REPLICA_ID: app2
 
   nginx:
-    image: nginx:1.27-alpine
+    # Pinned: "server ... resolve" in an upstream needs open-source nginx >= 1.27.3.
+    image: nginx:1.27.5-alpine
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
-    # nginx resolves app1/app2 only when it starts, so restart it when compose recreates them.
+    # Startup order only. nginx re-resolves app1/app2 by itself (see nginx.conf), so a
+    # replica that is killed and recreated needs no nginx restart.
     depends_on:
       app1:
         condition: service_healthy
-        restart: true
       app2:
         condition: service_healthy
-        restart: true
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
       interval: 2s

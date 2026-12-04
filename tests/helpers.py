@@ -1,8 +1,12 @@
 """Small helpers shared by the integration tests."""
 import asyncio
 import json
+import os
 import subprocess
+import time
 from pathlib import Path
+
+import httpx
 
 from harness import datagen
 
@@ -78,3 +82,88 @@ def log_lines(service: str) -> list[str]:
 def events(lines: list[str]) -> list[dict]:
     """The app's JSON log lines; other output is skipped."""
     return [json.loads(line) for line in lines if line.startswith('{"replica"')]
+
+
+# ---------------------------------------------------------------- checkout
+
+PAYMENT_URL = os.getenv("PAYMENT_URL", datagen.DEFAULT_PAYMENT_URL)
+TERMINAL = ("CONFIRMED", "PAYMENT_DECLINED", "FAILED_REFUNDED", "MANUAL_REVIEW")
+
+
+async def checkout(client, key, body, outcome=None, sell_fail=False):
+    """POST /checkout. outcome / sell_fail are honoured only by a TEST_MODE stack."""
+    headers = {"Idempotency-Key": key}
+    if outcome:
+        headers["X-Force-Outcome"] = outcome
+    if sell_fail:
+        headers["X-Force-Sell-Fail"] = "1"
+    return await client.post("/checkout", json=body, headers=headers)
+
+
+async def psp_charge(order_id: str) -> dict:
+    """The mock PSP's record for this order: {key, status, amount, refunded}."""
+    async with httpx.AsyncClient(base_url=PAYMENT_URL, timeout=10) as psp:
+        return (await psp.get(f"/charges/{order_id}")).json()
+
+
+async def order_status(pool, order_id: str) -> str:
+    return await pool.fetchval("SELECT status FROM orders WHERE id = $1", order_id)
+
+
+async def wait_settled(pool, timeout_s: float = 60.0) -> None:
+    """Until every saga is terminal (recovery has finished all parked ones)."""
+    async def settled():
+        return await pool.fetchval(
+            "SELECT count(*) = 0 FROM sagas WHERE step <> ALL($1::text[])", list(TERMINAL)
+        )
+
+    await eventually(settled, timeout_s)
+
+
+async def transitions(pool, order_id: str) -> list[tuple]:
+    """(from_step, to_step, actor) of real step changes, in order. Takeover rows excluded."""
+    rows = await pool.fetch(
+        "SELECT from_step, to_step, actor FROM saga_log"
+        " WHERE order_id = $1 AND from_step IS DISTINCT FROM to_step ORDER BY id",
+        order_id,
+    )
+    return [tuple(row) for row in rows]
+
+
+async def details(pool, order_id: str) -> list[dict]:
+    rows = await pool.fetch("SELECT detail FROM saga_log WHERE order_id = $1 ORDER BY id", order_id)
+    return [json.loads(row["detail"]) for row in rows]
+
+
+# ---------------------------------------------------------------- replicas
+
+STACK_ENV = ("RESERVATION_TTL_S", "DB_POOL_SIZE", "TEST_MODE", "CRASH_AT")
+
+
+def compose(*args: str, **env: str) -> str:
+    """docker compose with the test stack's env (TEST_MODE=1) plus `env`."""
+    full_env = {k: v for k, v in os.environ.items() if k not in STACK_ENV}
+    full_env.update(TEST_MODE="1", **env)
+    result = subprocess.run(
+        ["docker", "compose", *args], cwd=ROOT, env=full_env, capture_output=True, text=True, check=True
+    )
+    return result.stdout
+
+
+def start_replicas(*services: str, **env: str) -> None:
+    """(Re)create these replicas with this env and wait until healthy. nginx is never touched."""
+    compose("up", "-d", "--wait", "--no-deps", *services, **env)
+
+
+async def wait_until_nginx_reaches(client, replica: str, timeout_s: float = 15.0) -> float:
+    """Until GET /health through nginx is answered by `replica`. Returns the seconds it took."""
+    started = time.monotonic()
+    while time.monotonic() - started < timeout_s:
+        try:
+            response = await client.get("/health")
+            if response.headers.get("X-Replica") == replica:
+                return time.monotonic() - started
+        except httpx.HTTPError:
+            pass
+        await asyncio.sleep(0.2)
+    raise AssertionError(f"nginx did not reach {replica} within {timeout_s} s")

@@ -14,8 +14,10 @@ FORCE_OUTCOME = os.getenv("FORCE_OUTCOME") or None
 if FORCE_OUTCOME not in (None, *OUTCOMES):
     raise ValueError(f"unknown FORCE_OUTCOME: {FORCE_OUTCOME}")
 
+SEED = int(os.getenv("SEED", "42"))
+
 app = FastAPI()
-rng = random.Random(int(os.getenv("SEED", "42")))
+rng = random.Random(SEED)
 lock = asyncio.Lock()
 charges = {}    # key -> {"status": "CHARGED" | "DECLINED", "amount_minor": int}
 in_flight = {}  # key -> {"task": Task, "outcome": str, "amount_minor": int}
@@ -24,6 +26,10 @@ refunds = {}    # key -> refunded amount_minor
 
 class ChargeRequest(BaseModel):
     amount_minor: int
+
+
+class ResetRequest(BaseModel):
+    force_outcome: str | None = None
 
 
 def random_outcome() -> str:
@@ -63,7 +69,7 @@ async def process(key: str, amount_minor: int, outcome: str) -> tuple[int, dict]
         return 200, {"key": key, **charges[key]}
     finally:
         async with lock:
-            del in_flight[key]
+            in_flight.pop(key, None)  # a /reset may already have cleared it
 
 
 def status_of(key: str) -> str:
@@ -112,7 +118,12 @@ async def create_charge(
             task = asyncio.create_task(process(key, body.amount_minor, outcome))
             in_flight[key] = {"task": task, "outcome": outcome, "amount_minor": body.amount_minor}
     # shield: a caller that gives up must not cancel the charge itself.
-    code, result = await asyncio.shield(task)
+    try:
+        code, result = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if task.cancelled():  # aborted by /reset, not by our own caller going away
+            return JSONResponse({"key": key, "code": "RESET"}, status_code=503)
+        raise
     return JSONResponse(result, status_code=code)
 
 
@@ -127,6 +138,26 @@ async def list_charges():
 async def get_charge(key: str):
     async with lock:
         return describe(key)
+
+
+@app.post("/reset")
+async def reset(body: ResetRequest):
+    """Harness only: forget everything, reseed the RNG, set the default outcome.
+
+    In-flight charges are cancelled, so a late one can never land in the new state.
+    """
+    global rng, FORCE_OUTCOME
+    if body.force_outcome not in (None, *OUTCOMES):
+        raise HTTPException(400, f"unknown force_outcome: {body.force_outcome}")
+    async with lock:
+        for entry in in_flight.values():
+            entry["task"].cancel()
+        in_flight.clear()
+        charges.clear()
+        refunds.clear()
+        rng = random.Random(SEED)
+        FORCE_OUTCOME = body.force_outcome or None
+    return {"status": "reset", "force_outcome": FORCE_OUTCOME}
 
 
 @app.post("/refunds")

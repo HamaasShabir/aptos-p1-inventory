@@ -14,3 +14,11 @@ RECOVERY_INTERVAL_S = float(os.getenv("RECOVERY_INTERVAL_S", "1"))
 ALLOC_MAX_EXPANSIONS = int(os.getenv("ALLOC_MAX_EXPANSIONS", "50000"))
 ALLOC_BUDGET_MS = float(os.getenv("ALLOC_BUDGET_MS", "25"))
 DB_POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "20"))
+
+# Test-only switches, all off unless TEST_MODE=1 (see README).
+TEST_MODE = os.getenv("TEST_MODE") == "1"
+CRASH_AT = os.getenv("CRASH_AT") or None
+
+# A lease renewed just before a PSP call must outlive the call with room to spare.
+if LEASE_S <= PAYMENT_TIMEOUT_S + 5:
+    raise ValueError("LEASE_S must be greater than PAYMENT_TIMEOUT_S + 5")

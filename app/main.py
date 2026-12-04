@@ -8,8 +8,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app import config, db
-from app.api import health, inventory, reservations
-from app.workers import expiry_sweeper
+from app.api import checkout, health, inventory, orders, reservations
+from app.domain import payment_client
+from app.workers import expiry_sweeper, saga_recovery
 
 
 class JsonFormatter(logging.Formatter):
@@ -31,11 +32,17 @@ logging.basicConfig(level=logging.INFO, handlers=[handler])
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.pool = await db.create_pool()
-    sweeper = asyncio.create_task(expiry_sweeper.run(app.state.pool))
+    payment_client.open_client()
+    workers = [
+        asyncio.create_task(expiry_sweeper.run(app.state.pool)),
+        asyncio.create_task(saga_recovery.run(app.state.pool)),
+    ]
     yield
-    sweeper.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await sweeper
+    for worker in workers:
+        worker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await worker
+    await payment_client.close_client()
     await app.state.pool.close()
 
 
@@ -43,6 +50,8 @@ app = FastAPI(lifespan=lifespan)
 app.include_router(health.router)
 app.include_router(reservations.router)
 app.include_router(inventory.router)
+app.include_router(checkout.router)
+app.include_router(orders.router)
 
 
 @app.middleware("http")

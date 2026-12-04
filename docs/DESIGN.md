@@ -25,7 +25,7 @@ flowchart LR
   A --> PSP[mock_payment :9000]
 ```
 
-nginx round-robins and never retries a POST. Each replica runs a sweeper and saga recovery every second. Migrations run once, before the replicas start.
+nginx round-robins, never retries a POST, and re-resolves replica addresses every 5 s, so a replica that is killed and restarted on a new IP is found again without restarting nginx. Each replica runs a sweeper and saga recovery every second. Migrations run once, before the replicas start.
 
 ## 4. Data model and invariants
 
@@ -59,7 +59,7 @@ I rejected two alternatives:
 - **A global lock** would serialize unrelated SKUs.
 - **SERIALIZABLE** turns contention into aborts.
 
-**Reserve.** Allocate on an unlocked snapshot, then run one transaction: key row → reservation → decrements → lines → allocation decision → DONE. A lost race rolls back and retries on a fresh snapshot, 3 attempts in all; then a 409 is stored in its own transaction. So under extreme contention a cart can be refused while stock remains elsewhere.
+**Reserve.** Allocate on an unlocked snapshot, then run one transaction: key row → reservation → decrements → lines → allocation decision → DONE. A lost race rolls back and retries on a fresh snapshot after a random 5–25 ms pause, 5 attempts in all; then a 409 is stored in its own transaction. So under extreme contention a cart can be refused while stock remains elsewhere.
 
 **Expiry.** The sweeper releases up to 200 expired HELD rows per transaction, oldest first, using `FOR UPDATE SKIP LOCKED` (it never waits, so its order cannot deadlock). It never touches IN_CHECKOUT. If a bucket refuses a release, the batch rolls back and is redone one reservation per transaction. The bad one is logged as an error and stays HELD; the rest expire.
 
@@ -99,10 +99,12 @@ WHERE order_id = $1 AND step = $expected AND owner = $me;
 | REFUNDING (resumed) | refund again | guarded release → FAILED_REFUNDED |
 
 - **Terminal steps:** CONFIRMED, PAYMENT_DECLINED, FAILED_REFUNDED and MANUAL_REVIEW. MANUAL_REVIEW keeps the stock held and flags the order. The harness fails if any exist.
-- **PARK:** a guarded update sets `owner = NULL` and `lease_until = now() + backoff`. Backoff runs 1, 2, 4, 8 s, then stays at 10 s. The handler returns 202 and recovery takes over.
+- **PARK:** a guarded update sets `owner = NULL` and `lease_until = now() + backoff`. The backoff is the time already waited since the first charge, clamped to 1–10 s, so it roughly doubles without a counter. The handler returns 202 and recovery takes over.
+- **Releases:** decline and refund release buckets only if the guarded `IN_CHECKOUT → RELEASED` update touched a row; otherwise the stock was already released.
 - **PSP calls:** no DB connection is held across a PSP call. The lease is renewed just before it.
 - **Refunds:** only when a sell guard fails. A transient DB error leaves the saga at PAID.
-- **HTTP:** 201 confirmed, 402 declined, 409 conflict, 202 unknown, parked or manual review. Every response includes order_id.
+- **HTTP:** 201 confirmed, 402 declined, 409 conflict or FAILED_REFUNDED, 404 unknown reservation, 202 unknown, parked or manual review. order_id is in the body whenever an order exists.
+- **Final answer:** the terminal transition finds the key row by `resource_id = order_id` (unique per checkout order). A 409 for a second key keeps `resource_id` NULL, so it is never overwritten.
 
 ## 8. Payment unknown
 
@@ -121,7 +123,7 @@ Releasing on NOT_FOUND would be wrong. NOT_FOUND means "not recorded yet", and t
 
 Persisted: the saga row (with the first PSP attempt time), reservation_lines, order_id (the PSP and refund key) and saga_log.
 
-Every second, each replica claims up to 50 non-terminal sagas with `lease_until < now()` (`FOR UPDATE SKIP LOCKED`). It resumes each one from its persisted step. SKIP LOCKED is only for throughput; the guarded transition is what gives exclusivity. `attempts` counts only takeovers from a non-NULL owner, so waking a parked saga is not one.
+Every second, each replica claims up to 50 non-terminal sagas with `lease_until < now()` (`FOR UPDATE SKIP LOCKED`). It resumes each one from its persisted step. SKIP LOCKED is only for throughput; the guarded transition is what gives exclusivity. `attempts` counts only takeovers from a non-NULL owner, so waking a parked saga is not one. A takeover also writes a saga_log row with `from_step = to_step`. Claimed sagas are driven concurrently, so slow PSP calls cannot outlive the later leases in a batch.
 
 Execution is at-least-once, and every effect is idempotent: deduped by the client key, the guarded transition, or order_id at the PSP. So resuming twice is safe.
 
