@@ -1,6 +1,7 @@
 """Load: N shoppers through nginx, each one followed to a final answer.
 
-Three kinds of shopper (exact proportions, shuffled with the seed):
+Three kinds of shopper (exact proportions, ordered with the seed; every abandoned one
+starts in the opening wave, ahead of the express/two_step bulk, see make_flows):
   express    70%  POST /checkout with the cart
   two_step   20%  POST /reservations, think 0-2 s, then POST /checkout {reservation_id}
                   with a second key
@@ -16,7 +17,7 @@ harness/out/load_stats.json. Exits 1 if any request never got a proper final ans
 
 Run from the repo root (`make seed SCENARIO=flash` first):
     python -m harness.load_checkout [--n 5000] [--concurrency 300] [--seed 42]
-        [--two-step-pct 20] [--abandoned-pct 10]
+        [--two-step-pct 20] [--abandoned-pct 10] [--opening-others 1.0]
 `--kill-report EPOCH` sends nothing: it reads the last run's results and says how many
 requests were in flight at that moment, so a harness can prove a kill hit mid-run.
 """
@@ -55,6 +56,8 @@ FLOWS = ("express", "two_step", "abandoned")
 TWO_STEP_PCT = 20
 ABANDONED_PCT = 10
 MAX_THINK_S = 2.0  # a two_step shopper waits this long at most before checking out
+# Express and two_step shoppers mixed into the opening wave, per abandoned shopper.
+OPENING_OTHERS_PER_ABANDONED = 1.0
 # The ways a request may properly end (HELD: a reservation was made). Anything else (an
 # unexpected HTTP code, GAVE_UP, UNSETTLED) means a client was left without an answer.
 ANSWERED = (*TERMINAL, "HELD", "OUT_OF_STOCK", "RESERVATION_EXPIRED")
@@ -71,13 +74,24 @@ def make_carts(rng: random.Random, count: int) -> list[dict]:
     return carts
 
 
-def make_flows(rng: random.Random, count: int, two_step_pct: int, abandoned_pct: int) -> list[tuple[str, float]]:
-    """(flow, think seconds) for each shopper: exact proportions, in a shuffled order."""
+def make_flows(
+    rng: random.Random, count: int, two_step_pct: int, abandoned_pct: int, opening_others: float
+) -> list[tuple[str, float]]:
+    """(flow, think seconds) in the order shoppers start, in exact proportions.
+
+    Every abandoned shopper is in the opening wave, so it gets a hold while there is stock
+    and its expiry clock starts early. The wave also holds `opening_others` express and
+    two_step shoppers per abandoned one: with none, abandoned carts take nearly all of the
+    flash stock and hardly any order is left to test. The bulk follows the wave.
+    """
     two_step = round(count * two_step_pct / 100)
     abandoned = round(count * abandoned_pct / 100)
-    flows = ["express"] * (count - two_step - abandoned) + ["two_step"] * two_step + ["abandoned"] * abandoned
-    rng.shuffle(flows)
-    return [(flow, rng.uniform(0, MAX_THINK_S) if flow == "two_step" else 0.0) for flow in flows]
+    others = ["express"] * (count - two_step - abandoned) + ["two_step"] * two_step
+    rng.shuffle(others)
+    joining = min(len(others), round(abandoned * opening_others))
+    opening = ["abandoned"] * abandoned + others[:joining]
+    rng.shuffle(opening)
+    return [(flow, rng.uniform(0, MAX_THINK_S) if flow == "two_step" else 0.0) for flow in opening + others[joining:]]
 
 
 async def send(client: httpx.AsyncClient, path: str, key: str, body: dict):
@@ -208,6 +222,9 @@ def summarise(records: list[dict], started_at: float, total_s: float) -> dict:
         "keys_retried": sum(bool(r["retry_causes"]) for r in records),
         "retry_causes": dict(causes),
         "unanswered": sum(r["final_status"] not in ANSWERED for r in records),
+        "abandoned_all_sent_s": round(
+            max((r["sent_at"] for r in records if r["flow"] == "abandoned"), default=started_at) - started_at, 1
+        ),
         "started_at": started_at,
     }
 
@@ -228,9 +245,10 @@ def report(stats: dict) -> str:
     latency = stats["latency_ms"]
     lines = flow_table(stats["by_flow"]) + [
         "(HELD = reserved and then abandoned)",
+        f"abandoned shoppers sent  : all within the first {stats['abandoned_all_sent_s']} s",
         f"shoppers / requests      : {stats['shoppers']} / {stats['requests']}",
         f"first answers complete   : {stats['answering_s']} s ({stats['shoppers_per_s']} shoppers/s)",
-        f"all orders final         : {stats['total_s']} s",
+        f"load total duration      : {stats['total_s']} s (until every order was final)",
         "latency ms per request (send to first answer, retries included): "
         f"p50 {latency['p50']:.0f}  p95 {latency['p95']:.0f}  p99 {latency['p99']:.0f}  max {latency['max']:.0f}",
         f"client retries           : {stats['client_retries']} on {stats['keys_retried']} keys"
@@ -252,7 +270,7 @@ def make_clients(base_url: str, concurrency: int) -> list[httpx.AsyncClient]:
 async def run_load(args) -> list[dict]:
     rng = random.Random(args.seed)
     carts = make_carts(rng, args.n)
-    flows = make_flows(rng, args.n, args.two_step_pct, args.abandoned_pct)
+    flows = make_flows(rng, args.n, args.two_step_pct, args.abandoned_pct, args.opening_others)
     run = uuid.uuid4().hex[:8]  # new keys every run, so a second run is not a replay of the first
     slots = asyncio.Semaphore(args.concurrency)
     clients = make_clients(args.base_url, args.concurrency)
@@ -260,8 +278,12 @@ async def run_load(args) -> list[dict]:
     records = []
     try:
         with RESULTS_FILE.open("w") as out:
+            # Tasks, not bare coroutines: they queue for a slot in this order (as_completed
+            # alone would start coroutines in an arbitrary one).
             tasks = [
-                shop(clients[i % len(clients)], slots, i, flow, think_s, f"load-{run}-{i}", cart)
+                asyncio.create_task(
+                    shop(clients[i % len(clients)], slots, i, flow, think_s, f"load-{run}-{i}", cart)
+                )
                 for i, (cart, (flow, think_s)) in enumerate(zip(carts, flows))
             ]
             for finished in asyncio.as_completed(tasks):
@@ -295,6 +317,8 @@ def main() -> None:
     parser.add_argument("--n", type=int, default=5000, help="number of shoppers")
     parser.add_argument("--two-step-pct", type=int, default=TWO_STEP_PCT)
     parser.add_argument("--abandoned-pct", type=int, default=ABANDONED_PCT)
+    parser.add_argument("--opening-others", type=float, default=OPENING_OTHERS_PER_ABANDONED,
+                        help="express/two_step shoppers per abandoned one in the opening wave (0: abandoned only)")
     parser.add_argument("--concurrency", type=int, default=300)
     parser.add_argument("--seed", type=int, default=datagen.DEFAULT_SEED)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
@@ -314,7 +338,8 @@ def main() -> None:
     STATS_FILE.write_text(json.dumps(stats, indent=2) + "\n")
     print(report(stats))
     ok = stats["unanswered"] == 0
-    print(f"SUMMARY load {'PASS' if ok else 'FAIL'} {stats['unanswered']} of {len(records)}"
+    print(f"SUMMARY load {'PASS' if ok else 'FAIL'} load took {stats['total_s']} s, abandoned shoppers all sent"
+          f" within {stats['abandoned_all_sent_s']} s; {stats['unanswered']} of {len(records)}"
           " requests left without a proper final answer")
     sys.exit(0 if ok else 1)
 

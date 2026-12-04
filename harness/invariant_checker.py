@@ -15,7 +15,9 @@ Other modes, used by run_all.sh:
                                 or after S seconds
   --wait-quiet S --since EPOCH  wait until nothing is reserved and every saga is terminal,
                                 at most S seconds after EPOCH (--killed names the dead
-                                replica; --results adds what was HELD at the kill)
+                                replica; --results adds what was HELD at the kill and
+                                requires quiet within --ttl + 30 s of the last hold
+                                that was left to expire)
   --explain-sample N            GET /orders/{id}/allocation for N CONFIRMED orders
 """
 import argparse
@@ -378,8 +380,33 @@ async def holds_report(
                 f" expired by the sweeper: {expired}")
 
 
-async def wait_quiet(db_url: str, limit_s: float, since: float, killed: str, results_file: Path | None) -> bool:
-    """DoD 4: reserved = 0 and no saga still open, within limit_s of the kill."""
+# The newest hold that nobody checked out: the last one that had to wait for its TTL.
+LAST_HOLD_SQL = "SELECT EXTRACT(EPOCH FROM max(created_at))::float8 FROM reservations WHERE status = 'EXPIRED'"
+AFTER_LAST_HOLD_SLACK_S = 30  # on top of the TTL: sweeper tick, plus sagas still settling
+
+
+async def last_hold_report(
+    conn: asyncpg.Connection, quiet_at: float, db_ahead_s: float, ttl_s: float
+) -> tuple[bool, str]:
+    """(quiet came within TTL + 30 s of the last hold left to expire, the evidence)."""
+    created = await conn.fetchval(LAST_HOLD_SQL)
+    if created is None:
+        return False, "no hold was left to expire"
+    after_s = quiet_at - (created - db_ahead_s)
+    limit_s = ttl_s + AFTER_LAST_HOLD_SLACK_S
+    return after_s <= limit_s, (
+        f"quiet {after_s:.1f} s after the last hold left to expire was created"
+        f" (limit TTL + {AFTER_LAST_HOLD_SLACK_S} = {limit_s:.0f} s)"
+    )
+
+
+async def wait_quiet(
+    db_url: str, limit_s: float, since: float, killed: str, results_file: Path | None, ttl_s: float
+) -> bool:
+    """DoD 4: reserved = 0 and no saga still open, within limit_s of the kill.
+
+    The quiet time is when this wait first sees it, so it is never understated.
+    """
     conn = await asyncpg.connect(db_url)
     try:
         next_report = 0.0
@@ -395,15 +422,19 @@ async def wait_quiet(db_url: str, limit_s: float, since: float, killed: str, res
             await asyncio.sleep(0.5)
         db_ahead_s = await conn.fetchval("SELECT EXTRACT(EPOCH FROM clock_timestamp())::float8") - time.time()
         taken = await conn.fetchrow(TAKEOVER_SQL, killed, since, db_ahead_s)
-        holds_ok, holds = True, ""
+        holds_ok, holds, last_ok, last_hold = True, "", True, ""
         if results_file is not None:
             holds_ok, holds = await holds_report(conn, results_file, since, db_ahead_s)
+            last_ok, last_hold = await last_hold_report(conn, since + elapsed, db_ahead_s, ttl_s)
     finally:
         await conn.close()
-    ok = quiet and elapsed <= limit_s and holds_ok
-    detail = (
-        f"quiet {elapsed:.1f} s after the kill (limit {limit_s:.0f} s): reserved={state['reserved']},"
-        f" open sagas={state['open_sagas']}; sagas taken over from {killed}: {taken['sagas']}"
+    ok = quiet and elapsed <= limit_s and holds_ok and last_ok
+    detail = f"quiet {elapsed:.1f} s after the kill (limit {limit_s:.0f} s, margin {limit_s - elapsed:.1f} s)"
+    if last_hold:
+        detail += f"; {last_hold}"
+    detail += (
+        f"; reserved={state['reserved']}, open sagas={state['open_sagas']};"
+        f" sagas taken over from {killed}: {taken['sagas']}"
     )
     if taken["sagas"]:
         detail += f", {taken['finished']} of them final"
@@ -467,12 +498,15 @@ def main() -> None:
     parser.add_argument("--wait-held", type=int, default=0, metavar="H", help="for --wait-orders")
     parser.add_argument("--timeout", type=float, default=10, help="for --wait-orders")
     parser.add_argument("--since", type=float, help="for --wait-quiet: epoch time of the kill")
+    parser.add_argument("--ttl", type=float, default=300, help="for --wait-quiet: the stack's RESERVATION_TTL_S")
     parser.add_argument("--killed", default="app1", help="for --wait-quiet")
     args = parser.parse_args()
     if args.wait_orders is not None:
         job = wait_trigger(args.db_url, args.wait_orders, args.wait_held, args.timeout)
     elif args.wait_quiet is not None:
-        job = wait_quiet(args.db_url, args.wait_quiet, args.since or time.time(), args.killed, args.results)
+        job = wait_quiet(
+            args.db_url, args.wait_quiet, args.since or time.time(), args.killed, args.results, args.ttl
+        )
     elif args.explain_sample is not None:
         job = explain_sample(args.db_url, args.base_url, args.explain_sample, args.seed)
     else:

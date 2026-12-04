@@ -28,6 +28,10 @@ Both start with `docker compose down -v`, so they **delete the database**. `harn
 | two_step | 20% | `POST /reservations`, a random 0–2 s pause, then `POST /checkout {reservation_id}` with its own key |
 | abandoned | 10% | `POST /reservations`, never checked out |
 
+All abandoned shoppers start in an opening wave of about 2 s, mixed one-to-one with express and two_step shoppers; the rest follow.
+
+With a 5-minute TTL, a hold made late in a long run expires up to 300 s after it was made, which eats into the 6-minute recovery limit. The harness therefore front-loads the abandoned carts, and the recovery row prints the load's duration, the quiet time after the kill and after the last hold left to expire, and the remaining margin (360 s minus the quiet time after the kill), so a slow machine is visible rather than a surprise. The row passes only if the system is quiet within 360 s of the kill and within TTL + 30 s of that last hold.
+
 It kills app1 with SIGKILL while the load runs, as soon as 150 orders and 50 HELD reservations exist (if that does not happen within 10 s, it kills anyway and the recovery row fails). Then it waits until nothing is reserved and every saga is final; in the full run that includes the abandoned holds expiring after 300 s. The checks cover stock invariants, safety stock, PSP charge reconciliation, recovery time, idempotent replay, split rate against greedy, and the explanation API.
 
 It prints one PASS/FAIL row per item and exits non-zero on any FAIL. The report goes to `harness/out/run_summary.md`, which is committed as the record of the latest proof run; either target overwrites it, so run `make harness` last before committing. Step logs are in `harness/out/logs/`.
