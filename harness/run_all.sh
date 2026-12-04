@@ -7,7 +7,7 @@
 #   FAST=1 bash harness/run_all.sh   TTL 20 s, 1,000 checkouts, replica down 8 s
 #
 # N counts shoppers: 70% express checkout, 20% reserve then checkout, 10% reserve and
-# abandon (the abandoned ones all start in the first ~2 s). In full mode the abandoned holds expire after 300 s, so the run takes ~6 min.
+# abandon (the abandoned ones all start in the first ~3 s). In full mode the abandoned holds expire after 300 s, so the run takes ~6 min.
 #
 # Overrides: N, CONCURRENCY, SEED, DOWN_S, KILL_AFTER_ORDERS, KILL_AFTER_HELD, KILL_AT_S, PYTHON.
 # WARNING: it starts with `docker compose down -v`, which deletes the database.

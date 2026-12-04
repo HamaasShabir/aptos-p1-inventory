@@ -17,7 +17,7 @@ harness/out/load_stats.json. Exits 1 if any request never got a proper final ans
 
 Run from the repo root (`make seed SCENARIO=flash` first):
     python -m harness.load_checkout [--n 5000] [--concurrency 300] [--seed 42]
-        [--two-step-pct 20] [--abandoned-pct 10] [--opening-others 1.0]
+        [--two-step-pct 20] [--abandoned-pct 10] [--opening-others 2.0]
 `--kill-report EPOCH` sends nothing: it reads the last run's results and says how many
 requests were in flight at that moment, so a harness can prove a kill hit mid-run.
 """
@@ -57,7 +57,7 @@ TWO_STEP_PCT = 20
 ABANDONED_PCT = 10
 MAX_THINK_S = 2.0  # a two_step shopper waits this long at most before checking out
 # Express and two_step shoppers mixed into the opening wave, per abandoned shopper.
-OPENING_OTHERS_PER_ABANDONED = 1.0
+OPENING_OTHERS_PER_ABANDONED = 2.0
 # The ways a request may properly end (HELD: a reservation was made). Anything else (an
 # unexpected HTTP code, GAVE_UP, UNSETTLED) means a client was left without an answer.
 ANSWERED = (*TERMINAL, "HELD", "OUT_OF_STOCK", "RESERVATION_EXPIRED")
