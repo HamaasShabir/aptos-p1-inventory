@@ -1,0 +1,42 @@
+# AI working files (never committed)
+CLAUDE.md
+**/CLAUDE.md
+CLAUDE.local.md
+HANDOFF.md
+PROMPTS.md
+.claude/
+.cursor/
+notes/
+
+# problem statements stay private
+*.pdf
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
+
+# env / secrets
+.env
+.env.*
+!.env.example
+
+# harness output (keep the sample summaries)
+harness/out/*
+!harness/out/README.md
+!harness/out/hot_sku.md
+!harness/out/alloc_bench.md
+
+# OS / editors / build
+.DS_Store
+.idea/
+.vscode/
+*.zip
+
+# local hook source (moved into .git/hooks)
+/commit-msg
