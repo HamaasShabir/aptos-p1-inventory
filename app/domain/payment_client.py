@@ -2,7 +2,12 @@
 
 No function here raises into the saga: every failure becomes an answer that the saga
 already knows how to handle (UNKNOWN, UNREACHABLE, or False for a refund).
+
+Every call runs inside asyncio.timeout(PAYMENT_TIMEOUT_S): ONE budget for waiting for a
+free connection, connecting, sending and the reply together. (httpx's own timeout counts
+each of those phases separately, so alone it would allow several times as long.)
 """
+import asyncio
 import logging
 import uuid
 
@@ -18,7 +23,7 @@ def open_client() -> None:
     global _client
     _client = httpx.AsyncClient(
         base_url=config.PAYMENT_URL,
-        # One budget for connecting, waiting for a free connection and the reply.
+        # Per phase only, a backstop: the total budget is the asyncio.timeout around each call.
         timeout=config.PAYMENT_TIMEOUT_S,
         limits=httpx.Limits(max_connections=256),
     )
@@ -35,7 +40,8 @@ async def charge(order_id: uuid.UUID, amount_minor: int, force_outcome: str | No
     if config.TEST_MODE and force_outcome:
         headers["X-Force-Outcome"] = force_outcome
     try:
-        response = await _client.post("/charges", json={"amount_minor": amount_minor}, headers=headers)
+        async with asyncio.timeout(config.PAYMENT_TIMEOUT_S):
+            response = await _client.post("/charges", json={"amount_minor": amount_minor}, headers=headers)
         status = response.json().get("status") if response.status_code == 200 else None
     except Exception as error:  # timeout, connection error, bad JSON: all mean "unknown"
         log.warning("psp_charge_failed", extra={"fields": {"order_id": str(order_id), "error": repr(error)}})
@@ -49,7 +55,8 @@ async def charge(order_id: uuid.UUID, amount_minor: int, force_outcome: str | No
 async def get_charge(order_id: uuid.UUID) -> str:
     """CHARGED, DECLINED, PENDING, NOT_FOUND or UNREACHABLE."""
     try:
-        response = await _client.get(f"/charges/{order_id}")
+        async with asyncio.timeout(config.PAYMENT_TIMEOUT_S):
+            response = await _client.get(f"/charges/{order_id}")
         status = response.json().get("status") if response.status_code == 200 else None
     except Exception as error:
         log.warning("psp_lookup_failed", extra={"fields": {"order_id": str(order_id), "error": repr(error)}})
@@ -62,7 +69,8 @@ async def get_charge(order_id: uuid.UUID) -> str:
 async def refund(order_id: uuid.UUID) -> bool:
     """True once the PSP confirms the refund. Safe to repeat: same key, same refund."""
     try:
-        response = await _client.post("/refunds", headers={"Idempotency-Key": str(order_id)})
+        async with asyncio.timeout(config.PAYMENT_TIMEOUT_S):
+            response = await _client.post("/refunds", headers={"Idempotency-Key": str(order_id)})
         refunded = response.status_code == 200 and response.json().get("status") == "REFUNDED"
     except Exception as error:
         log.warning("psp_refund_failed", extra={"fields": {"order_id": str(order_id), "error": repr(error)}})

@@ -72,26 +72,51 @@ def body(cart_id: str) -> dict:
 
 # ---------------------------------------------------------------- measuring
 
-def cpu_stat_files(containers: list[str]) -> dict[str, Path]:
+def cpu_stat_files(containers: list[str]) -> dict[str, Path | None]:
     """From "service=container_id" arguments: each service's cgroup cpu.stat. The directory
-    name holds the id (docker/<id>, or docker-<id>.scope under systemd)."""
+    name holds the id (docker/<id>, or docker-<id>.scope under systemd).
+
+    CPU is context, not a result: a service whose file cannot be found (another cgroup
+    layout, cgroup v1, no id given) gets None and its CPU is reported as n/a.
+    """
     ids = dict(entry.split("=", 1) for entry in containers)
     files = {}
     for service in SERVICES:
-        found = list(CGROUP_ROOT.rglob(f"*{ids[service]}*/cpu.stat")) if ids.get(service) else []
-        if len(found) != 1:
-            raise SystemExit(f"no cpu.stat for {service} (id {ids.get(service)!r}): is the stack up?")
-        files[service] = found[0]
+        try:
+            found = list(CGROUP_ROOT.rglob(f"*{ids[service]}*/cpu.stat")) if ids.get(service) else []
+        except OSError:
+            found = []
+        files[service] = found[0] if len(found) == 1 else None
+        if files[service] is None:
+            print(f"note: no cpu.stat for {service} (id {ids.get(service)!r}); its CPU is reported as n/a",
+                  flush=True)
     return files
 
 
-def cpu_usec(cpu_stat: Path) -> int:
-    """CPU time a container has used since it started (cgroup v2)."""
-    for line in cpu_stat.read_text().splitlines():
-        name, value = line.split()
+def cpu_usec(cpu_stat: Path | None) -> int | None:
+    """CPU time a container has used since it started (cgroup v2), or None if unknown."""
+    if cpu_stat is None:
+        return None
+    try:
+        text = cpu_stat.read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        name, _, value = line.partition(" ")
         if name == "usage_usec":
             return int(value)
-    raise RuntimeError(f"no usage_usec in {cpu_stat}")
+    return None  # cgroup v1 has no usage_usec
+
+
+def cpu_share(before: int | None, after: int | None, wall: float) -> float | None:
+    """CPU over the run, 100 = one core; None if either reading is missing."""
+    if before is None or after is None:
+        return None
+    return (after - before) / 1e6 / wall * 100
+
+
+def pct(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.0f}%"
 
 
 async def replica_paths(service: str) -> dict:
@@ -248,7 +273,7 @@ async def one_run(args, number: int, shards: int, pool: asyncpg.Pool | None) -> 
 
     stop.set()
     lock_waits = await sampler
-    cpu = {s: (cpu_usec(args.cpu_stats[s]) - cpu_before[s]) / 1e6 / wall * 100 for s in SERVICES}
+    cpu = {s: cpu_share(cpu_before[s], cpu_usec(args.cpu_stats[s]), wall) for s in SERVICES}
     paths_after = await all_paths(direct)
 
     outcomes = [outcome for outcome, _ in results]
@@ -275,7 +300,7 @@ async def one_run(args, number: int, shards: int, pool: asyncpg.Pool | None) -> 
         f" p50/p95/p99 {run['p50']:.0f}/{run['p95']:.0f}/{run['p99']:.0f} ms,"
         f" lock waits {run['lock_mean']:.1f} mean / {run['lock_max']} max, paths {run['paths']},"
         f" 409s {run['n409']}, errors {len(errors)}{' ' + str(dict(Counter(errors))) if errors else ''},"
-        f" CPU app1 {cpu['app1']:.0f}% app2 {cpu['app2']:.0f}% pg {cpu['postgres']:.0f}%"
+        f" CPU app1 {pct(cpu['app1'])} app2 {pct(cpu['app2'])} pg {pct(cpu['postgres'])}"
         f" client {client_cpu:.0f}%, invariant {'BROKEN: ' + ', '.join(broken) if broken else 'ok'}",
         flush=True,
     )
@@ -288,8 +313,13 @@ def median_of(runs: list[dict], mode: str, shards: int, key: str) -> float:
     return statistics.median(r[key] for r in runs if r["mode"] == mode and r["shards"] == shards)
 
 
-def mean_cpu(runs: list[dict], mode: str, shards: int, service: str) -> float:
-    return statistics.fmean(r["cpu"][service] for r in runs if r["mode"] == mode and r["shards"] == shards)
+def mean_cpu(runs: list[dict], mode: str, shards: int, service: str) -> float | None:
+    values = [r["cpu"][service] for r in runs if r["mode"] == mode and r["shards"] == shards]
+    return None if None in values else statistics.fmean(values)
+
+
+def busier(a: float | None, b: float | None) -> float | None:
+    return None if a is None or b is None else max(a, b)
 
 
 def path_mix(runs: list[dict], mode: str) -> dict:
@@ -314,7 +344,7 @@ def table(runs: list[dict]) -> str:
             f"| {r['mode']} | {r['shards']} | {r['run']} | {r['rate']:.0f} | {r['db_rate']:.0f}"
             f" | {r['p50']:.0f} | {r['p95']:.0f} | {r['p99']:.0f} | {r['lock_mean']:.1f} / {r['lock_max']}"
             f" | {' | '.join(paths)} | {r['n409']} | {len(r['errors'])}"
-            f" | {r['cpu']['app1']:.0f}% / {r['cpu']['app2']:.0f}% / {r['cpu']['postgres']:.0f}% / {r['client_cpu']:.0f}% |"
+            f" | {pct(r['cpu']['app1'])} / {pct(r['cpu']['app2'])} / {pct(r['cpu']['postgres'])} / {r['client_cpu']:.0f}% |"
         )
     return "\n".join(lines)
 
@@ -337,7 +367,7 @@ def interpretation(runs: list[dict], durability: dict, pool_size: str) -> list[s
     """Plain sentences derived only from the numbers above."""
     http_gain, direct_gain = gain(runs, "http"), gain(runs, "direct")
     mix = path_mix(runs, "http")
-    app_cpu = {n: max(mean_cpu(runs, "http", n, "app1"), mean_cpu(runs, "http", n, "app2")) for n in (1, 8)}
+    app_cpu = {n: busier(mean_cpu(runs, "http", n, "app1"), mean_cpu(runs, "http", n, "app2")) for n in (1, 8)}
     pg_cpu = {n: mean_cpu(runs, "http", n, "postgres") for n in (1, 8)}
     client_cpu = max(r["client_cpu"] for r in runs if r["mode"] == "http")
     direct_cpu = statistics.fmean(r["client_cpu"] for r in runs if r["mode"] == "direct" and r["shards"] == 8)
@@ -362,10 +392,12 @@ def interpretation(runs: list[dict], durability: dict, pool_size: str) -> list[s
         + (", so this gain is a lower bound too." if direct_cpu >= 90 else ".")
     )
     out.append(
-        f"- CPU (100% = one core): the busier replica averaged {app_cpu[1]:.0f}% at 1 shard and"
-        f" {app_cpu[8]:.0f}% at 8 (one uvicorn worker each, so ~100% is its ceiling); Postgres"
-        f" {pg_cpu[1]:.0f}% → {pg_cpu[8]:.0f}%; the load client peaked at {client_cpu:.0f}%."
+        f"- CPU (100% = one core): the busier replica averaged {pct(app_cpu[1])} at 1 shard and"
+        f" {pct(app_cpu[8])} at 8 (one uvicorn worker each, so ~100% is its ceiling); Postgres"
+        f" {pct(pg_cpu[1])} → {pct(pg_cpu[8])}; the load client peaked at {client_cpu:.0f}%."
+        + (" (n/a: this host's cgroup counters could not be read.)" if None in (app_cpu[8], pg_cpu[8]) else "")
     )
+    replica_busy = app_cpu[8] is not None and app_cpu[8] >= 85
     out.append(
         f"- Fixed, not tuned: DB_POOL_SIZE {pool_size} per replica, fsync {durability['fsync']},"
         f" synchronous_commit {durability['synchronous_commit']} (every reserve waits for one WAL flush)."
@@ -376,7 +408,7 @@ def interpretation(runs: list[dict], durability: dict, pool_size: str) -> list[s
             f"the load client (one Python process) reaches {client_cpu:.0f}% of a core, so the 8-shard"
             " HTTP figure is a lower bound on what the service can do"
         )
-    if app_cpu[8] >= 85:
+    if replica_busy:
         limits.append(f"the busier replica is at {app_cpu[8]:.0f}% of its single core")
     if limits:
         line = (
@@ -388,7 +420,7 @@ def interpretation(runs: list[dict], durability: dict, pool_size: str) -> list[s
         out.append(line)
     if http_gain < 0.20:
         causes = []
-        if app_cpu[8] >= 85:
+        if replica_busy:
             causes.append(
                 f"the replicas are CPU-bound ({app_cpu[8]:.0f}% of their single core at 8 shards): the"
                 " Python work per request (HTTP, JSON, allocator, asyncpg) caps throughput before the row lock does"

@@ -4,10 +4,10 @@
 
 | To do this | You need on your machine |
 |---|---|
-| Run the service, seed it, run the proof run and the benchmarks | Docker with compose v2, make, bash |
+| Run the service, seed it, run the proof run and the benchmarks | Docker with Compose 2.20 or later (tested on 5.8.1; `make harness` checks it), make, bash |
 | Run the tests (`make test`, `make stress`) | the same, plus Python 3.12 (installed into `.venv` by `make venv`) |
 
-Ports 8080, 9000 and 5433 on 127.0.0.1 must be free. The times below were measured on a Mac with Docker Desktop (12 CPUs) with the base images already downloaded. The very first run also downloads them and installs packages, which depends on your network.
+The stack publishes ports 8080 (nginx), 9000 (mock PSP) and 5433 (Postgres) on 127.0.0.1; if one is taken, pick others for every command, e.g. `export APTOS_HTTP_PORT=18080 APTOS_PSP_PORT=19000 APTOS_PG_PORT=15433` (the harness itself does not use them). The times below were measured on a Mac with Docker Desktop (12 CPUs) with the base images already downloaded. The very first run also downloads them and installs packages, which depends on your network.
 
 ## Quickstart
 

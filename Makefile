@@ -3,7 +3,12 @@ PYTHON ?= python3.12
 SCENARIO ?= flash
 SEED ?= 42
 SHARDS ?= 1
-DB_URL ?= postgresql://aptos:aptos@127.0.0.1:5433/aptos
+# Host ports of the stack (docker-compose.yml reads the same variables).
+APTOS_HTTP_PORT ?= 8080
+APTOS_PSP_PORT ?= 9000
+APTOS_PG_PORT ?= 5433
+export APTOS_HTTP_PORT APTOS_PSP_PORT APTOS_PG_PORT
+DB_URL ?= postgresql://aptos:aptos@127.0.0.1:$(APTOS_PG_PORT)/aptos
 TEST_TTL_S := 3
 STRESS_RUNS ?= 10
 COMPOSE_UP := docker compose up -d --build --wait

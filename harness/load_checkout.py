@@ -21,6 +21,9 @@ Run in the harness container, from the repo root (`make seed SCENARIO=flash` fir
         [--two-step-pct 20] [--abandoned-pct 10] [--opening-others 2.0]
 `--kill-report EPOCH` sends nothing: it reads the last run's results and says how many
 requests were in flight at that moment, so a harness can prove a kill hit mid-run.
+`--oos-report APP_LOG` sends nothing either: of the OUT_OF_STOCK answers the clients got,
+it counts those the app logged as "all 5 attempts lost a race" (stock may have remained:
+false OUT_OF_STOCK candidates), and adds that to load_stats.json.
 """
 import argparse
 import asyncio
@@ -312,6 +315,29 @@ def kill_report(kill_epoch: float) -> bool:
     return mid_run
 
 
+# The app logs a lost-races OUT_OF_STOCK under the endpoint's idempotency scope; an
+# express checkout reserves under "checkout:reserve" with the client's checkout key.
+PATH_OF_SCOPE = {"reservations": "/reservations", "checkout:reserve": "/checkout"}
+
+
+def oos_report(app_log: Path) -> bool:
+    """Information, never a failure: how many OUT_OF_STOCK answers may have been false."""
+    answered = {(r["path"], r["key"]) for r in read_results() if r["final_status"] == "OUT_OF_STOCK"}
+    lost = set()
+    for line in app_log.read_text().splitlines():
+        if '"out_of_stock_after_lost_races"' in line:
+            event = json.loads(line)
+            lost.add((PATH_OF_SCOPE.get(event["endpoint"]), event["key"]))
+    candidates = len(answered & lost)
+    print(f"false-OOS candidates     : {candidates} of {len(answered)} OUT_OF_STOCK answers"
+          " (all 5 attempts lost a race; stock may have remained)")
+    stats = json.loads(STATS_FILE.read_text())
+    stats["false_oos_candidates"] = candidates
+    STATS_FILE.write_text(json.dumps(stats, indent=2) + "\n")
+    print(f"SUMMARY oos INFO false-OOS candidates: {candidates} of {len(answered)} OUT_OF_STOCK answers")
+    return True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--n", type=int, default=5000, help="number of shoppers")
@@ -323,9 +349,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=datagen.DEFAULT_SEED)
     parser.add_argument("--base-url", default=datagen.DEFAULT_BASE_URL)
     parser.add_argument("--kill-report", type=float, metavar="EPOCH")
+    parser.add_argument("--oos-report", type=Path, metavar="APP_LOG")
     args = parser.parse_args()
     if args.kill_report is not None:
         sys.exit(0 if kill_report(args.kill_report) else 1)
+    if args.oos_report is not None:
+        sys.exit(0 if oos_report(args.oos_report) else 1)
 
     express_pct = 100 - args.two_step_pct - args.abandoned_pct
     if min(express_pct, args.two_step_pct, args.abandoned_pct) < 0:

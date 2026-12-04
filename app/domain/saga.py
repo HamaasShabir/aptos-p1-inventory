@@ -1,9 +1,11 @@
 """Checkout saga: Tx A, the steps, and transition(), the only writer of a saga's step.
 
-Ownership: a replica may act on a saga only while `sagas.owner` is its REPLICA_ID.
-Every write is guarded by `owner = me` (and the expected step); 0 rows updated means
-someone else owns it now, so we raise LostOwnership and stop. That guard is the
-fencing token. No DB connection is held while the PSP is being called.
+Ownership: every acquisition of a saga (Tx A, or one recovery claim) gets a fresh owner
+token, "<REPLICA_ID>:<8 hex>". A coroutine may act on the saga only while `sagas.owner`
+is its own token. Every write is guarded by `owner = <token>` (and the expected step);
+0 rows updated means someone else owns it now, so we raise LostOwnership and stop. The
+token is the fencing token: two coroutines, even in one process, never share one.
+No DB connection is held while the PSP is being called.
 
 Lock order inside a transaction: reservation row -> stock buckets (sorted) -> saga row
 -> order row -> idempotency row.
@@ -23,6 +25,8 @@ from app.domain.inventory import BucketPick
 
 ENDPOINT = "checkout"  # idempotency scope
 TERMINAL = ("CONFIRMED", "PAYMENT_DECLINED", "FAILED_REFUNDED", "MANUAL_REVIEW")
+# For SQL text: the same list as the partial index sagas_open_lease, so that index applies.
+TERMINAL_SQL = "(" + ", ".join(f"'{step}'" for step in TERMINAL) + ")"
 log = logging.getLogger("saga")
 
 
@@ -35,7 +39,8 @@ class SellRefused(Exception):
 
 
 class StockMismatch(Exception):
-    """A bucket holds less reserved stock than the reservation lines say. Needs a person."""
+    """A bucket holds less reserved stock than the reservation lines say. Needs a person:
+    retrying cannot help, so the saga goes to MANUAL_REVIEW with the stock still held."""
 
 
 class Rejection(NamedTuple):
@@ -56,8 +61,13 @@ class Saga:
     order_id: uuid.UUID
     reservation_id: uuid.UUID
     amount_minor: int
-    me: str
+    owner: str  # the fencing token of this acquisition, see new_owner()
     force: Overrides = Overrides()
+
+
+def new_owner() -> str:
+    """A fresh owner token for one acquisition of a saga (Tx A or a recovery claim)."""
+    return f"{config.REPLICA_ID}:{uuid.uuid4().hex[:8]}"
 
 
 def crash_point(name: str) -> None:
@@ -86,6 +96,7 @@ async def start(
 ) -> Saga | Rejection:
     """Tx A: key row -> reservation HELD to IN_CHECKOUT -> order + saga. Raises DuplicateKey."""
     order_id = uuid.uuid4()
+    owner = new_owner()
     async with db.transaction(pool) as conn:
         await idempotency.claim(conn, ENDPOINT, key, digest)
         moved = await conn.execute(
@@ -111,19 +122,19 @@ async def start(
         await conn.execute(
             "INSERT INTO sagas (order_id, step, owner, lease_until)"
             " VALUES ($1, 'RESERVED', $2, now() + make_interval(secs => $3))",
-            order_id, config.REPLICA_ID, config.LEASE_S,
+            order_id, owner, config.LEASE_S,
         )
         await conn.execute(
             "INSERT INTO saga_log (order_id, from_step, to_step, actor, detail)"
             " VALUES ($1, NULL, 'RESERVED', $2, '{\"event\": \"created\"}')",
-            order_id, config.REPLICA_ID,
+            order_id, owner,
         )
         await conn.execute(
             "UPDATE idempotency_keys SET resource_id = $3 WHERE endpoint = $1 AND key = $2",
             ENDPOINT, key, order_id,
         )
-    log.info("order_created", extra={"fields": {"order_id": str(order_id), "step": "RESERVED"}})
-    return Saga(order_id, reservation_id, amount_minor, config.REPLICA_ID, force)
+    log.info("order_created", extra={"fields": {"order_id": str(order_id), "step": "RESERVED", "owner": owner}})
+    return Saga(order_id, reservation_id, amount_minor, owner, force)
 
 
 async def _why_not_held(conn: asyncpg.Connection, reservation_id: uuid.UUID) -> Rejection:
@@ -142,13 +153,14 @@ async def _why_not_held(conn: asyncpg.Connection, reservation_id: uuid.UUID) -> 
 # ---------------------------------------------------------------- guarded writes
 
 async def transition(
-    conn: asyncpg.Connection, order_id: uuid.UUID, expected: str, new: str, me: str,
+    conn: asyncpg.Connection, order_id: uuid.UUID, expected: str, new: str, owner: str,
     detail: dict, final_response: tuple[int, dict] | None = None,
 ) -> None:
     """Move the saga from `expected` to `new`, in the caller's transaction.
 
-    The only writer of sagas.step and (after Tx A) orders.status. Also renews the lease,
-    logs to saga_log and, for a terminal step, stores the checkout's final answer.
+    The only writer of sagas.step and (after Tx A) orders.status. Guarded by the expected
+    step AND this acquisition's owner token. Also renews the lease, logs to saga_log
+    (actor = the token) and, for a terminal step, stores the checkout's final answer.
     """
     moved = await conn.execute(
         "UPDATE sagas SET step = $3::saga_step, updated_at = now(),"
@@ -157,7 +169,7 @@ async def transition(
         " first_psp_attempt_at = CASE WHEN $3::saga_step = 'PAYMENT_PENDING'"
         "   THEN COALESCE(first_psp_attempt_at, now()) ELSE first_psp_attempt_at END"
         " WHERE order_id = $1 AND step = $2 AND owner = $4",
-        order_id, expected, new, me, config.LEASE_S,
+        order_id, expected, new, owner, config.LEASE_S,
     )
     if moved != "UPDATE 1":
         raise LostOwnership(f"{order_id}: {expected} -> {new}")
@@ -165,7 +177,7 @@ async def transition(
     await conn.execute(
         "INSERT INTO saga_log (order_id, from_step, to_step, actor, detail)"
         " VALUES ($1, $2, $3, $4, $5::jsonb)",
-        order_id, expected, new, me, idempotency.canonical_json(detail),
+        order_id, expected, new, owner, idempotency.canonical_json(detail),
     )
     if new in TERMINAL:
         code, body = final_response
@@ -181,7 +193,7 @@ async def _heartbeat(pool: asyncpg.Pool, saga: Saga, step: str) -> None:
     renewed = await pool.execute(
         "UPDATE sagas SET lease_until = now() + make_interval(secs => $4), updated_at = now()"
         " WHERE order_id = $1 AND step = $2 AND owner = $3",
-        saga.order_id, step, saga.me, config.LEASE_S,
+        saga.order_id, step, saga.owner, config.LEASE_S,
     )
     if renewed != "UPDATE 1":
         raise LostOwnership(f"{saga.order_id}: heartbeat at {step}")
@@ -198,7 +210,7 @@ async def _park(conn: asyncpg.Connection, saga: Saga, step: str, reason: str) ->
         " lease_until = now() + make_interval(secs => LEAST(10, GREATEST(1,"
         "   COALESCE(EXTRACT(EPOCH FROM now() - first_psp_attempt_at), 1))))"
         " WHERE order_id = $1 AND step = $2 AND owner = $3",
-        saga.order_id, step, saga.me, reason,
+        saga.order_id, step, saga.owner, reason,
     )
     if parked != "UPDATE 1":
         raise LostOwnership(f"{saga.order_id}: park at {step}")
@@ -211,8 +223,9 @@ async def drive(pool: asyncpg.Pool, saga: Saga, step: str) -> str:
     """Run from `step` until terminal or parked. Returns the step reached.
 
     After an error that step may lag behind the database, but it is then never terminal,
-    so the caller answers 202 and a replay reads the real state. Any error stops the run: on LostOwnership someone else has it; on a DB error the
-    lease runs out and recovery resumes from the persisted step. Never retried here.
+    so the caller answers 202 and a replay reads the real state. Any error stops the run:
+    on LostOwnership someone else has it; on a DB error the lease runs out and recovery
+    resumes from the persisted step. Never retried here.
     """
     try:
         while step not in TERMINAL:
@@ -234,17 +247,17 @@ async def drive(pool: asyncpg.Pool, saga: Saga, step: str) -> str:
     return step
 
 
-async def resume(pool: asyncpg.Pool, order_id: uuid.UUID, step: str) -> str:
-    """Recovery entry point: the saga was just claimed by this replica."""
+async def resume(pool: asyncpg.Pool, order_id: uuid.UUID, step: str, owner: str) -> str:
+    """Recovery entry point: the saga was just claimed with this owner token."""
     row = await pool.fetchrow("SELECT reservation_id, amount_minor FROM orders WHERE id = $1", order_id)
-    saga = Saga(order_id, row["reservation_id"], row["amount_minor"], config.REPLICA_ID)
+    saga = Saga(order_id, row["reservation_id"], row["amount_minor"], owner)
     return await drive(pool, saga, step)
 
 
 async def _reserved(pool: asyncpg.Pool, saga: Saga) -> tuple[str, bool]:
     # Persist PAYMENT_PENDING (with first_psp_attempt_at and a fresh lease) BEFORE charging.
     async with db.transaction(pool) as conn:
-        await transition(conn, saga.order_id, "RESERVED", "PAYMENT_PENDING", saga.me, {})
+        await transition(conn, saga.order_id, "RESERVED", "PAYMENT_PENDING", saga.owner, {})
     crash_point("after_payment_pending")
     outcome = await payment_client.charge(saga.order_id, saga.amount_minor, saga.force.outcome)
     crash_point("after_psp_response")
@@ -272,17 +285,20 @@ async def _apply_outcome(
     """
     if outcome == "CHARGED":
         async with db.transaction(pool) as conn:
-            await transition(conn, saga.order_id, step, "PAID", saga.me, {"psp": outcome, "via": via})
+            await transition(conn, saga.order_id, step, "PAID", saga.owner, {"psp": outcome, "via": via})
         crash_point("after_paid")
         return "PAID", False
     if outcome == "DECLINED":
-        async with db.transaction(pool) as conn:
-            released = await _release_if_in_checkout(conn, saga.reservation_id)
-            await transition(
-                conn, saga.order_id, step, "PAYMENT_DECLINED", saga.me,
-                {"psp": outcome, "via": via, "stock_released": released},
-                final_response(saga.order_id, "PAYMENT_DECLINED"),
-            )
+        try:
+            async with db.transaction(pool) as conn:
+                released = await _release_if_in_checkout(conn, saga.reservation_id)
+                await transition(
+                    conn, saga.order_id, step, "PAYMENT_DECLINED", saga.owner,
+                    {"psp": outcome, "via": via, "stock_released": released},
+                    final_response(saga.order_id, "PAYMENT_DECLINED"),
+                )
+        except StockMismatch as mismatch:
+            return await _manual_review(pool, saga, step, {"psp": outcome, "via": via}, mismatch)
         return "PAYMENT_DECLINED", False
     return await _unresolved(pool, saga, step, outcome, via)
 
@@ -298,12 +314,12 @@ async def _unresolved(pool: asyncpg.Pool, saga: Saga, step: str, outcome: str, v
         if too_old:
             # Stock stays held: we still do not know whether the customer paid.
             await transition(
-                conn, saga.order_id, step, "MANUAL_REVIEW", saga.me, {"psp": outcome, "via": via},
+                conn, saga.order_id, step, "MANUAL_REVIEW", saga.owner, {"psp": outcome, "via": via},
                 final_response(saga.order_id, "MANUAL_REVIEW"),
             )
             return "MANUAL_REVIEW", False
         if step == "PAYMENT_PENDING":
-            await transition(conn, saga.order_id, step, "PAYMENT_UNKNOWN", saga.me, {"psp": outcome, "via": via})
+            await transition(conn, saga.order_id, step, "PAYMENT_UNKNOWN", saga.owner, {"psp": outcome, "via": via})
             step = "PAYMENT_UNKNOWN"
         await _park(conn, saga, step, f"psp {via}: {outcome}")
     return step, True
@@ -326,7 +342,7 @@ async def _paid(pool: asyncpg.Pool, saga: Saga) -> tuple[str, bool]:
                 raise SellRefused("a bucket refused the sale")
             await _create_shipments(conn, saga.order_id, picks)
             await transition(
-                conn, saga.order_id, "PAID", "CONFIRMED", saga.me, {},
+                conn, saga.order_id, "PAID", "CONFIRMED", saga.owner, {},
                 final_response(saga.order_id, "CONFIRMED"),
             )
             crash_point("in_sell_tx")
@@ -335,7 +351,7 @@ async def _paid(pool: asyncpg.Pool, saga: Saga) -> tuple[str, bool]:
         # Deterministic, so retrying cannot help: the sell tx rolled back; refund instead.
         log.error("sell_refused", extra={"fields": {"order_id": str(saga.order_id), "step": "PAID", "reason": str(refused)}})
         async with db.transaction(pool) as conn:
-            await transition(conn, saga.order_id, "PAID", "REFUNDING", saga.me, {"reason": str(refused)})
+            await transition(conn, saga.order_id, "PAID", "REFUNDING", saga.owner, {"reason": str(refused)})
         crash_point("after_refunding")
         return "REFUNDING", False
 
@@ -348,13 +364,33 @@ async def _refunding(pool: asyncpg.Pool, saga: Saga) -> tuple[str, bool]:
             await _park(conn, saga, "REFUNDING", "refund failed")
         return "REFUNDING", True
     crash_point("after_refund_response")
-    async with db.transaction(pool) as conn:
-        released = await _release_if_in_checkout(conn, saga.reservation_id)
-        await transition(
-            conn, saga.order_id, "REFUNDING", "FAILED_REFUNDED", saga.me,
-            {"stock_released": released}, final_response(saga.order_id, "FAILED_REFUNDED"),
-        )
+    try:
+        async with db.transaction(pool) as conn:
+            released = await _release_if_in_checkout(conn, saga.reservation_id)
+            await transition(
+                conn, saga.order_id, "REFUNDING", "FAILED_REFUNDED", saga.owner,
+                {"stock_released": released}, final_response(saga.order_id, "FAILED_REFUNDED"),
+            )
+    except StockMismatch as mismatch:
+        return await _manual_review(pool, saga, "REFUNDING", {"refunded": True}, mismatch)
     return "FAILED_REFUNDED", False
+
+
+async def _manual_review(
+    pool: asyncpg.Pool, saga: Saga, step: str, detail: dict, mismatch: StockMismatch
+) -> tuple[str, bool]:
+    """A release the buckets refused. That transaction rolled back, so the reservation is
+    still IN_CHECKOUT and its stock stays held. Retrying cannot help: hand it to a person."""
+    log.error("release_refused", extra={"fields": {
+        "order_id": str(saga.order_id), "step": step, "reservation_id": str(mismatch),
+    }})
+    async with db.transaction(pool) as conn:
+        await transition(
+            conn, saga.order_id, step, "MANUAL_REVIEW", saga.owner,
+            detail | {"reason": "release refused by a bucket"},
+            final_response(saga.order_id, "MANUAL_REVIEW"),
+        )
+    return "MANUAL_REVIEW", False
 
 
 # ---------------------------------------------------------------- stock helpers

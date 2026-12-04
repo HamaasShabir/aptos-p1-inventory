@@ -9,10 +9,12 @@ import asyncpg
 import httpx
 
 # In the harness container docker-compose.yml sets these three to the service names. The
-# fallbacks are the ports the stack publishes on the host, which the tests use.
-DEFAULT_DB_URL = os.getenv("DB_URL", "postgresql://aptos:aptos@127.0.0.1:5433/aptos")
-DEFAULT_BASE_URL = os.getenv("BASE_URL", "http://127.0.0.1:8080")
-DEFAULT_PAYMENT_URL = os.getenv("PAYMENT_URL", "http://127.0.0.1:9000")
+# fallbacks are the ports the stack publishes on the host (APTOS_*_PORT), which the tests use.
+DEFAULT_DB_URL = os.getenv(
+    "DB_URL", f"postgresql://aptos:aptos@127.0.0.1:{os.getenv('APTOS_PG_PORT', '5433')}/aptos"
+)
+DEFAULT_BASE_URL = os.getenv("BASE_URL", f"http://127.0.0.1:{os.getenv('APTOS_HTTP_PORT', '8080')}")
+DEFAULT_PAYMENT_URL = os.getenv("PAYMENT_URL", f"http://127.0.0.1:{os.getenv('APTOS_PSP_PORT', '9000')}")
 DEFAULT_SEED = 42
 
 CITY_LAT, CITY_LON = 12.9716, 77.5946  # Bengaluru

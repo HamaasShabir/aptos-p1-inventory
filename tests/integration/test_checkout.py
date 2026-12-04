@@ -7,8 +7,8 @@ from collections import Counter
 
 from harness.invariant_checker import fetch_charges
 from tests.helpers import (
-    PAYMENT_URL, bucket, cart, checkout, details, order_status, psp_charge, reserve, skus,
-    status_of, transitions, wait_settled, warehouses,
+    PAYMENT_URL, bucket, cart, checkout, details, events, log_lines, order_status, psp_charge, reserve,
+    skus, status_of, transitions, wait_settled, warehouses,
 )
 
 HAPPY_PATH = [
@@ -131,6 +131,77 @@ async def test_late_record_is_never_released_before_the_charge_lands(client, poo
     assert await bucket(pool, "A", "N1") == (8, 0, 2)
     charges = await fetch_charges(PAYMENT_URL)
     assert [(c["key"], c["status"], c["refunded"]) for c in charges] == [(order_id, "CHARGED", False)]
+
+
+async def test_unknown_for_too_long_goes_to_manual_review_and_keeps_the_stock(client, pool, load, psp_default):
+    await load(warehouses(1), skus("A"), [("A", "N1", 0, 10)])
+    await psp_default("timeout_not_charged")  # every charge stays in flight for 10 s, then fails
+    reservation = await _reserved(client)
+    key, body = str(uuid.uuid4()), {"reservation_id": reservation}
+    response = await checkout(client, key, body)
+    assert response.status_code == 202
+    order_id = response.json()["order_id"]
+    try:
+        # As if the first charge had been sent 200 s ago (UNKNOWN_MAX_AGE_S = 120); wake recovery.
+        await pool.execute(
+            "UPDATE sagas SET first_psp_attempt_at = now() - interval '200 seconds', lease_until = now()"
+            " WHERE order_id = $1",
+            order_id,
+        )
+        await wait_settled(pool)
+
+        assert await order_status(pool, order_id) == "MANUAL_REVIEW"
+        replayed = await checkout(client, key, body)
+        assert (replayed.status_code, replayed.json()) == (202, {"order_id": order_id, "status": "MANUAL_REVIEW"})
+        assert await status_of(pool, reservation) == "IN_CHECKOUT"  # stock stays held for a person
+        assert await bucket(pool, "A", "N1") == (8, 2, 0)
+        steps = [to for _, to, _ in await transitions(pool, order_id)]
+        assert steps == ["RESERVED", "PAYMENT_PENDING", "PAYMENT_UNKNOWN", "MANUAL_REVIEW"]
+    finally:
+        await load(warehouses(1), skus("A"), [("A", "N1", 0, 1)])  # the checker fails on MANUAL_REVIEW
+
+
+async def test_a_release_the_buckets_refuse_goes_to_manual_review_once(client, pool, load):
+    await load(warehouses(1), skus("A"), [("A", "N1", 0, 10)])
+    reservation = await _reserved(client)
+    # Corrupt the bucket: it no longer holds the 2 reserved units the lines say it does.
+    await pool.execute("UPDATE stock_buckets SET reserved = 0, available = 10 WHERE sku = 'A'")
+    try:
+        response = await checkout(client, str(uuid.uuid4()), {"reservation_id": reservation}, "decline")
+
+        assert response.status_code == 202
+        order_id = response.json()["order_id"]
+        assert response.json()["status"] == "MANUAL_REVIEW"
+        assert await status_of(pool, reservation) == "IN_CHECKOUT"
+        steps = [to for _, to, _ in await transitions(pool, order_id)]
+        assert steps == ["RESERVED", "PAYMENT_PENDING", "MANUAL_REVIEW"]  # terminal: no retry loop
+        refused = [
+            e for e in events(log_lines("app1") + log_lines("app2"))
+            if e["event"] == "release_refused" and e["order_id"] == order_id
+        ]
+        assert [e["level"] for e in refused] == ["ERROR"]
+    finally:
+        await load(warehouses(1), skus("A"), [("A", "N1", 0, 1)])  # remove the corruption
+
+
+async def test_concurrent_same_key_express_checkouts_make_one_order(client, pool, load):
+    await load(warehouses(1), skus("A"), [("A", "N1", 0, 10)])
+    key, body = str(uuid.uuid4()), cart([("A", 1)])
+
+    # A slow PSP keeps the first request busy, so the others race it and each other.
+    responses = await asyncio.gather(*(checkout(client, key, body, "timeout_charged") for _ in range(10)))
+
+    assert {r.status_code for r in responses} <= {201, 202}
+    order_ids = {r.json()["order_id"] for r in responses}
+    assert len(order_ids) == 1
+    assert await pool.fetchval("SELECT count(*) FROM orders") == 1
+    assert await pool.fetchval("SELECT count(*) FROM reservations") == 1
+    scopes = await pool.fetch("SELECT endpoint FROM idempotency_keys WHERE key = $1 ORDER BY endpoint", key)
+    assert [row["endpoint"] for row in scopes] == ["checkout", "checkout:reserve"]
+    await wait_settled(pool)
+    replayed = await checkout(client, key, body)
+    assert (replayed.status_code, replayed.json()) == (201, {"order_id": order_ids.pop(), "status": "CONFIRMED"})
+    assert await bucket(pool, "A", "N1") == (9, 0, 1)
 
 
 async def test_same_key_while_in_flight_gets_the_same_order(client, pool, load):

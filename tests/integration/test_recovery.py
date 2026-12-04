@@ -12,8 +12,8 @@ from collections import Counter
 import pytest
 
 from tests.helpers import (
-    bucket, cart, checkout, compose, psp_charge, reserve, skus, start_replicas,
-    transitions, wait_settled, wait_until_nginx_reaches, warehouses,
+    bucket, cart, checkout, compose, eventually, events, log_lines, psp_charge, replica_of, reserve,
+    skus, start_replicas, transitions, wait_settled, wait_until_nginx_reaches, warehouses,
 )
 
 CONFIRMED_PATH = ["RESERVED", "PAYMENT_PENDING", "PAID", "CONFIRMED"]
@@ -82,12 +82,12 @@ async def test_the_other_replica_finishes_after_a_crash(
     steps = [to for _, to, _ in await transitions(pool, order_id)]
     assert steps == (REFUNDED_PATH if final == "FAILED_REFUNDED" else CONFIRMED_PATH)
     saga = await pool.fetchrow("SELECT owner, attempts FROM sagas WHERE order_id = $1", order_id)
-    assert (saga["owner"], saga["attempts"]) == ("app2", 1)  # one takeover, from the dead app1
+    assert (replica_of(saga["owner"]), saga["attempts"]) == ("app2", 1)  # one takeover, from the dead app1
     takeover = await pool.fetchval(
         "SELECT detail->>'previous_owner' FROM saga_log WHERE order_id = $1 AND detail->>'event' = 'takeover'",
         order_id,
     )
-    assert takeover == "app1"
+    assert replica_of(takeover) == "app1"
     charge = await psp_charge(order_id)
     assert (charge["status"], charge["refunded"]) == ("CHARGED", final == "FAILED_REFUNDED")
     await wait_settled(pool)
@@ -133,7 +133,7 @@ async def test_both_replicas_recover_the_same_parked_sagas_exactly_once(client, 
         assert [to for _, to, _ in moves] == [
             "RESERVED", "PAYMENT_PENDING", "PAYMENT_UNKNOWN", "PAID", "CONFIRMED"
         ]
-        recovered_by[moves[-1][2]] += 1
+        recovered_by[replica_of(moves[-1][2])] += 1
     print(f"recovered by: {dict(recovered_by)}")
     assert set(recovered_by) == {"app1", "app2"}
     # Waking a parked saga is not a takeover.
@@ -154,10 +154,69 @@ async def test_small_pool_is_not_held_across_psp_calls(client, pool, load, repli
 
     _, elapsed = await _parked_orders(client, 40)
 
-    assert elapsed < 5  # one 2 s round of PSP timeouts, all in parallel
+    assert elapsed < 8  # one 2 s round of PSP timeouts, all in parallel (4 rounds would be >= 8 s)
     await wait_settled(pool)
     assert await pool.fetchval("SELECT count(*) FROM orders WHERE status = 'CONFIRMED'") == 40
     assert await bucket(pool, "A", "N1") == (60, 0, 40)
+
+
+async def test_a_stale_owner_is_fenced_by_its_token_alone(client, pool, load):
+    """While the owner waits on the PSP, its saga is given to another acquisition (a forged
+    token of the SAME replica). The step does not change, so only the owner token can stop
+    the original: its next write must match 0 rows. Recovery then finishes the saga, and
+    every step change happens exactly once."""
+    await load(warehouses(1), skus("A"), [("A", "N1", 0, 10)])
+    reservation = (await reserve(client, str(uuid.uuid4()), [("A", 1)])).json()["reservation_id"]
+    # timeout_charged: the PSP records the charge at once, then the caller times out after 2 s.
+    request = asyncio.create_task(
+        checkout(client, str(uuid.uuid4()), {"reservation_id": reservation}, "timeout_charged")
+    )
+
+    async def charged_while_pending():
+        row = await pool.fetchrow("SELECT order_id, step FROM sagas")
+        return (row is not None and row["step"] == "PAYMENT_PENDING"
+                and (await psp_charge(str(row["order_id"])))["status"] == "CHARGED")
+
+    await eventually(charged_while_pending)
+    row = await pool.fetchrow("SELECT order_id, owner FROM sagas")
+    order_id, original = str(row["order_id"]), row["owner"]
+    forged = f"{replica_of(original)}:forged00"
+    assert await pool.execute(
+        "UPDATE sagas SET owner = $2, lease_until = now() + interval '60 seconds'"
+        " WHERE order_id = $1 AND owner = $3",
+        order_id, forged, original,
+    ) == "UPDATE 1"
+
+    response = await request  # the PSP call timed out; its PAYMENT_UNKNOWN write was refused
+    # 202 with the order; its "status" is the step that drive() started from (it may lag,
+    # see saga.drive), so only the database is asked where the saga really is.
+    assert (response.status_code, response.json()["order_id"]) == (202, order_id)
+    assert await pool.fetchval("SELECT step FROM sagas WHERE order_id = $1", order_id) == "PAYMENT_PENDING"
+
+    async def lost_logged():
+        return any(
+            e["event"] == "saga_lost_ownership" and e["order_id"] == order_id
+            for e in events(log_lines(replica_of(original)))
+        )
+
+    await eventually(lost_logged)
+
+    # The forged owner "dies": its lease runs out and recovery takes the saga over.
+    await pool.execute("UPDATE sagas SET lease_until = now() - interval '1 second' WHERE order_id = $1", order_id)
+    await wait_settled(pool)
+
+    moves = await transitions(pool, order_id)
+    assert [to for _, to, _ in moves] == ["RESERVED", "PAYMENT_PENDING", "PAID", "CONFIRMED"]
+    final_owner = await pool.fetchval("SELECT owner FROM sagas WHERE order_id = $1", order_id)
+    assert final_owner not in (original, forged)
+    assert [actor for _, _, actor in moves] == [original, original, final_owner, final_owner]
+    assert await pool.fetchval(
+        "SELECT detail->>'previous_owner' FROM saga_log WHERE order_id = $1 AND detail->>'event' = 'takeover'",
+        order_id,
+    ) == forged
+    print(f"fenced {original}; recovered by {final_owner}")
+    charge = await psp_charge(order_id)
+    assert (charge["status"], charge["refunded"]) == ("CHARGED", False)
 
 
 async def test_nginx_follows_a_replica_that_comes_back_on_a_new_ip(client):

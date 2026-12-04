@@ -1,6 +1,7 @@
 """Reservation creation and reads."""
 import asyncio
 import json
+import logging
 import random
 import uuid
 from collections.abc import Iterable
@@ -12,6 +13,7 @@ from app.domain import allocator, idempotency, inventory
 
 MAX_ATTEMPTS = 5
 JITTER_S = (0.005, 0.025)  # pause between lost races, so retries spread out
+log = logging.getLogger("reservations")
 
 
 class LostRace(Exception):
@@ -41,7 +43,7 @@ async def create(
     if row is not None and row["status"] == "DONE":
         return idempotency.replay(row, digest)
 
-    short_sku = None
+    short_sku, lost_races = None, 0
     for attempt in range(MAX_ATTEMPTS):
         if attempt > 0:
             await asyncio.sleep(random.uniform(*JITTER_S))
@@ -57,11 +59,16 @@ async def create(
             body = await _reserve_once(pool, endpoint, key, digest, cart_id, ship_to, allocation, sharded)
             return 201, body
         except LostRace as lost:
-            short_sku = lost.sku  # rolled back; try again on a fresh snapshot
+            short_sku, lost_races = lost.sku, lost_races + 1  # rolled back; retry on a fresh snapshot
         except idempotency.DuplicateKey:
             # Rolled back. The winner has committed, so a new transaction can read its answer.
             return idempotency.replay(await idempotency.lookup(pool, endpoint, key), digest)
 
+    if lost_races == MAX_ATTEMPTS:
+        # Every attempt's snapshot showed enough stock and every attempt lost a race, so
+        # stock may remain: a false OUT_OF_STOCK candidate. (Otherwise the last snapshot
+        # itself showed too little.) The harness counts these per client key.
+        log.info("out_of_stock_after_lost_races", extra={"fields": {"endpoint": endpoint, "key": key, "sku": short_sku}})
     return await idempotency.store_rejection(
         pool, endpoint, key, digest, 409, {"code": "OUT_OF_STOCK", "sku": short_sku}
     )

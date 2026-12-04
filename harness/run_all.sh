@@ -56,6 +56,26 @@ rm -f "$LOGS"/*.log "$OUT/results.jsonl" "$OUT/load_stats.json"  # the committed
 
 step() { echo; echo "== $(date '+%H:%M:%S') $*"; }
 die() { echo "run_all: $*" >&2; exit 1; }
+
+# Docker Compose: `cgroup:` needs 2.15 (Compose docs), the global `--progress quiet` flag
+# came later (about 2.20, from the release notes; not tested). Tested on v5.8.1. Checked
+# both by version and by trying the flag, so the message is right even if 2.20 is not.
+MIN_COMPOSE=2.20.0
+check_compose() {
+    local version major minor patch min_major min_minor min_patch
+    version="$(docker compose version --short 2>/dev/null)" ||
+        die "'docker compose' (Compose v2 plugin) not found; install Docker Compose >= $MIN_COMPOSE"
+    version="${version#v}"
+    IFS=. read -r major minor patch <<<"${version%%[-+]*}"
+    IFS=. read -r min_major min_minor min_patch <<<"$MIN_COMPOSE"
+    if (( major < min_major || (major == min_major && (minor < min_minor ||
+            (minor == min_minor && ${patch:-0} < min_patch))) )); then
+        die "Docker Compose $version is too old: the harness needs >= $MIN_COMPOSE (tested on 5.8.1)"
+    fi
+    docker compose --progress quiet version >/dev/null 2>&1 ||
+        die "Docker Compose $version does not support '--progress quiet'; please update Compose"
+}
+check_compose
 # run <log name> <command...>: show the output and keep it.
 run() { local name="$1"; shift; "$@" 2>&1 | tee "$LOGS/$name.log"; }
 
@@ -101,6 +121,12 @@ step "wait until nothing is reserved and no saga is open (limit $QUIET_LIMIT_S s
 run quiet "${HARNESS_PY[@]}" harness/invariant_checker.py --wait-quiet "$QUIET_LIMIT_S" --since "$KILL_EPOCH" \
     --killed "$KILL_SERVICE" --results "$RESULTS" --ttl "$TTL"
 
+# Every app log line of the proof run, kept (gitignored) before anything reseeds the data.
+# app1 was restarted, not recreated, so its log still holds the lines from before the kill.
+docker compose logs --no-log-prefix app1 app2 >"$LOGS/app.log" 2>/dev/null
+step "false OUT_OF_STOCK candidates (all 5 attempts lost a race)"
+run oos "${HARNESS_PY[@]}" harness/load_checkout.py --oos-report "harness/out/logs/app.log"
+
 step "invariants, safety stock and charge reconciliation"
 run invariants "${HARNESS_PY[@]}" harness/invariant_checker.py --results "$RESULTS"
 
@@ -111,7 +137,7 @@ step "allocation explanation API"
 run explain "${HARNESS_PY[@]}" harness/invariant_checker.py --explain-sample 100 --seed "$SEED"
 
 # Not a PASS/FAIL row: anything the replicas themselves logged as an error.
-docker compose logs --no-log-prefix app1 app2 2>/dev/null | grep '"level": "ERROR"' >"$LOGS/app_errors_raw.log"
+grep '"level": "ERROR"' "$LOGS/app.log" >"$LOGS/app_errors_raw.log"
 sed -n 's/.*"event": "\([^"]*\)".*/\1/p' "$LOGS/app_errors_raw.log" | sort | uniq -c >"$LOGS/app_errors.log"
 
 step "allocation benchmark against the greedy baseline (on freshly seeded flash stock)"
@@ -120,6 +146,8 @@ run alloc "${HARNESS_PY[@]}" harness/alloc_bench.py --seed "$SEED"
 
 step "hot-SKU benchmark: 1 vs 8 shards (reseeds the hot-sku scenario before every run)"
 # Through make: that target is the one place that hands the benchmark its container ids.
+# The committed report goes first, so a failed bench can never leave old numbers behind.
+rm -f "$OUT/hot_sku.md"
 run hot_sku make -s --no-print-directory hot-sku-bench SEED="$SEED"
 HOT_RC=$?
 
@@ -198,9 +226,11 @@ block() { # block <title> <file> : a fenced copy of a log, without the SUMMARY l
     echo "Finished $(date -u '+%Y-%m-%dT%H:%M:%SZ'). Verdict: $VERDICT."
     echo
     echo "$TABLE"
-    block "Load" "$LOGS/load.log"
+    cat "$LOGS/load.log" "$LOGS/oos.log" >"$LOGS/load_and_oos.log"
+    block "Load" "$LOGS/load_and_oos.log"
     cat "$LOGS/trigger.log" "$LOGS/chaos.log" >"$LOGS/kill.log"
     block "Replica kill" "$LOGS/kill.log"
+    block "Recovery after the kill" "$LOGS/quiet.log"
     block "Invariant checks" "$LOGS/invariants.log"
     block "Idempotency replay" "$LOGS/idem.log"
     echo
@@ -210,7 +240,11 @@ block() { # block <title> <file> : a fenced copy of a log, without the SUMMARY l
     echo
     echo "## Hot-SKU benchmark (1 vs 8 shards)"
     echo
-    sed -n '/^## Medians/,$p' "$OUT/hot_sku.md" | sed 's/^## /### /'
+    if [ -s "$OUT/hot_sku.md" ]; then
+        sed -n '/^## Medians/,$p' "$OUT/hot_sku.md" | sed 's/^## /### /'
+    else
+        echo "Not produced: see harness/out/logs/hot_sku.log."
+    fi
     printf '\n## ERROR lines in the app logs (count, event)\n\n```\n'
     if [ -s "$LOGS/app_errors.log" ]; then cat "$LOGS/app_errors.log"; else echo "none"; fi
     printf '```\n'
@@ -220,6 +254,7 @@ step "result ($MODE mode)"
 echo "$TABLE"
 echo
 grep -v '^SUMMARY ' "$LOGS/load.log"
+grep -v '^SUMMARY ' "$LOGS/oos.log"
 echo
 echo "app ERROR log lines: $(wc -l <"$LOGS/app_errors_raw.log" | tr -d ' ')"
 echo "verdict: $VERDICT. Full report: $SUMMARY"

@@ -3,6 +3,8 @@
 A lease runs out because the owner died or stalled (a takeover) or because the saga
 was parked on purpose (owner NULL, waiting on the PSP). SKIP LOCKED only spreads the
 work between replicas; exclusivity comes from the owner-guarded writes in saga.py.
+Each claim takes a fresh owner token (saga.new_owner), so a saga resumed here can never
+pass the guard of an earlier acquisition, even one in this same process.
 """
 import asyncio
 import logging
@@ -15,10 +17,10 @@ from app.domain import saga
 BATCH_SIZE = 50
 log = logging.getLogger("recovery")
 
-CLAIM_SQL = """
+CLAIM_SQL = f"""
     WITH due AS (
         SELECT order_id, owner AS previous_owner FROM sagas
-        WHERE step NOT IN ('CONFIRMED', 'PAYMENT_DECLINED', 'FAILED_REFUNDED', 'MANUAL_REVIEW')
+        WHERE step NOT IN {saga.TERMINAL_SQL}
           AND lease_until < now()
         ORDER BY lease_until
         LIMIT $3
@@ -35,21 +37,23 @@ CLAIM_SQL = """
 
 async def recover_once(pool: asyncpg.Pool) -> int:
     """Claim up to BATCH_SIZE due sagas, then drive them all at once. Returns how many."""
+    owner = saga.new_owner()  # one token per claim; a batch never holds a saga twice
     async with db.transaction(pool) as conn:
-        claimed = await conn.fetch(CLAIM_SQL, config.REPLICA_ID, config.LEASE_S, BATCH_SIZE)
+        claimed = await conn.fetch(CLAIM_SQL, owner, config.LEASE_S, BATCH_SIZE)
         takeovers = [row for row in claimed if row["previous_owner"] is not None]
         await conn.executemany(
             "INSERT INTO saga_log (order_id, from_step, to_step, actor, detail)"
             " VALUES ($1, $2, $2, $3, jsonb_build_object('event', 'takeover', 'previous_owner', $4::text))",
-            [(row["order_id"], row["step"], config.REPLICA_ID, row["previous_owner"]) for row in takeovers],
+            [(row["order_id"], row["step"], owner, row["previous_owner"]) for row in takeovers],
         )
     for row in takeovers:
         log.warning("saga_takeover", extra={"fields": {
-            "order_id": str(row["order_id"]), "step": row["step"], "previous_owner": row["previous_owner"],
+            "order_id": str(row["order_id"]), "step": row["step"],
+            "previous_owner": row["previous_owner"], "owner": owner,
         }})
     # Concurrently: one by one, a batch of 2 s PSP calls would outlive the later leases.
     results = await asyncio.gather(
-        *(saga.resume(pool, row["order_id"], row["step"]) for row in claimed),
+        *(saga.resume(pool, row["order_id"], row["step"], owner) for row in claimed),
         return_exceptions=True,
     )
     for row, result in zip(claimed, results):

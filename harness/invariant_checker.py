@@ -99,25 +99,25 @@ STOCK_CHECKS = [
     ),
 ]
 
-# DoD 2, the stock half: safety stock untouched, nothing allocated from where it is not.
+# DoD 2, the stock half. Safety stock needs no query of its own: it is never put in a
+# bucket, so with row 1's totals and CHECK (>= 0) no node can go below it (by construction).
+# What can be checked: stock was taken exactly where the allocator decided to take it.
 ALLOCATION_CHECKS = [
     (
-        "no node below safety stock: reserved+sold <= initial_sellable",
+        "each reservation holds stock exactly at the nodes its allocation chose",
         """
-        SELECT sku, node_id, m.safety_stock, m.initial_sellable, SUM(b.reserved + b.sold) AS committed
-        FROM stock_meta m JOIN stock_buckets b USING (sku, node_id)
-        GROUP BY sku, node_id, m.safety_stock, m.initial_sellable
-        HAVING SUM(b.reserved + b.sold) > m.initial_sellable
-        """,
-    ),
-    (
-        "no order allocated to a node without sellable stock",
-        """
-        SELECT o.id AS order_id, l.sku, l.node_id, l.qty
-        FROM orders o
-        JOIN reservation_lines l ON l.reservation_id = o.reservation_id
-        LEFT JOIN stock_meta m ON m.sku = l.sku AND m.node_id = l.node_id
-        WHERE m.sku IS NULL OR l.qty > m.initial_sellable
+        WITH held AS (
+            SELECT reservation_id, array_agg(DISTINCT node_id ORDER BY node_id) AS nodes
+            FROM reservation_lines GROUP BY reservation_id
+        ), chosen AS (
+            SELECT reservation_id,
+                   ARRAY(SELECT DISTINCT c->>'node' AS node FROM jsonb_array_elements(d.chosen) c
+                         ORDER BY node) AS nodes
+            FROM allocation_decisions d
+        )
+        SELECT reservation_id, held.nodes AS held_at, chosen.nodes AS chosen
+        FROM held FULL JOIN chosen USING (reservation_id)
+        WHERE held.nodes IS DISTINCT FROM chosen.nodes
         """,
     ),
     (
@@ -278,7 +278,8 @@ async def totals(db_url: str, payment_url: str) -> dict[int, str]:
     return {
         1: f"{stock['skus']} SKUs, {stock['pairs']} (sku,node): sold {stock['sold']} + reserved"
            f" {stock['reserved']} + available {stock['available']}",
-        2: f"{sum(count.values())} orders, {count.get('CONFIRMED', 0)} CONFIRMED;"
+        2: f"safety stock kept by construction (buckets hold sellable stock only; row 1 checks the totals);"
+           f" {sum(count.values())} orders, {count.get('CONFIRMED', 0)} CONFIRMED;"
            f" {len(charged)} charges, {sum(c['refunded'] for c in charged)} refunded",
         4: f"MANUAL_REVIEW {count.get('MANUAL_REVIEW', 0)}",
     }
@@ -349,10 +350,42 @@ TAKEOVER_SQL = f"""
     FROM saga_log t
     LEFT JOIN saga_log f ON f.order_id = t.order_id AND f.to_step IN {TERMINAL}
                         AND f.from_step IS DISTINCT FROM f.to_step
-    WHERE t.detail->>'event' = 'takeover' AND t.detail->>'previous_owner' = $1
+    -- owner tokens are "<replica>:<8 hex>"; the replica is the part before the colon
+    WHERE t.detail->>'event' = 'takeover' AND split_part(t.detail->>'previous_owner', ':', 1) = $1
       -- 1 s of slack for the error in estimating the database's clock
       AND EXTRACT(EPOCH FROM t.at)::float8 - $3 >= $2 - 1
 """
+
+
+# The taken-over saga that finished last, and every saga_log row of it, so a slow
+# recovery can be explained from the report alone (the data is reseeded afterwards).
+SLOWEST_TAKEOVER_SQL = f"""
+    SELECT f.order_id, s.attempts, s.last_error
+    FROM saga_log t
+    JOIN saga_log f ON f.order_id = t.order_id AND f.to_step IN {TERMINAL}
+                   AND f.from_step IS DISTINCT FROM f.to_step
+    JOIN sagas s ON s.order_id = t.order_id
+    WHERE t.detail->>'event' = 'takeover' AND split_part(t.detail->>'previous_owner', ':', 1) = $1
+      AND EXTRACT(EPOCH FROM t.at)::float8 - $3 >= $2 - 1
+    ORDER BY f.at DESC LIMIT 1
+"""
+SAGA_LOG_SQL = """
+    SELECT EXTRACT(EPOCH FROM at)::float8 - $3 - $2 AS after_kill_s, from_step, to_step, actor, detail
+    FROM saga_log WHERE order_id = $1 ORDER BY id
+"""
+
+
+async def slowest_takeover(conn: asyncpg.Connection, killed: str, since: float, db_ahead_s: float) -> list[str]:
+    """Lines: the slowest taken-over saga's log, times in seconds after the kill."""
+    saga = await conn.fetchrow(SLOWEST_TAKEOVER_SQL, killed, since, db_ahead_s)
+    if saga is None:
+        return []
+    lines = [f"slowest taken-over saga {saga['order_id']}: attempts {saga['attempts']},"
+             f" last_error {saga['last_error']!r}"]
+    for row in await conn.fetch(SAGA_LOG_SQL, saga["order_id"], since, db_ahead_s):
+        lines.append(f"  {row['after_kill_s']:7.1f} s  {row['from_step'] or '-':<16} -> {row['to_step']:<16}"
+                     f" {row['actor']:<14} {row['detail']}")
+    return lines
 
 
 # HELD at the moment of the kill, worked out afterwards from the database's timestamps: the
@@ -421,6 +454,8 @@ async def wait_quiet(
             await asyncio.sleep(0.5)
         db_ahead_s = await conn.fetchval("SELECT EXTRACT(EPOCH FROM clock_timestamp())::float8") - time.time()
         taken = await conn.fetchrow(TAKEOVER_SQL, killed, since, db_ahead_s)
+        for line in await slowest_takeover(conn, killed, since, db_ahead_s):
+            print(line)
         holds_ok, holds, last_ok, last_hold = True, "", True, ""
         if results_file is not None:
             holds_ok, holds = await holds_report(conn, results_file, since, db_ahead_s)

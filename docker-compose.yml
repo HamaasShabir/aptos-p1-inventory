@@ -38,8 +38,10 @@ services:
       POSTGRES_USER: aptos
       POSTGRES_PASSWORD: aptos
       POSTGRES_DB: aptos
+    # Host ports: APTOS_PG_PORT, APTOS_HTTP_PORT, APTOS_PSP_PORT (defaults 5433, 8080, 9000).
+    # Only the tests on the host use them; the harness runs on the compose network.
     ports:
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:${APTOS_PG_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -73,9 +75,10 @@ services:
     # Pinned: "server ... resolve" in an upstream needs open-source nginx >= 1.27.3.
     image: nginx:1.27.5-alpine
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${APTOS_HTTP_PORT:-8080}:8080"
     volumes:
-      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      # z: lets the container read the file on SELinux hosts (ignored elsewhere).
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro,z
     # Startup order only. nginx re-resolves app1/app2 by itself (see nginx.conf), so a
     # replica that is killed and recreated needs no nginx restart.
     depends_on:
@@ -96,7 +99,7 @@ services:
       SEED: ${SEED:-42}
       FORCE_OUTCOME: ${FORCE_OUTCOME:-}
     ports:
-      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:${APTOS_PSP_PORT:-9000}:9000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/health', timeout=3)"]
       interval: 2s
@@ -116,8 +119,8 @@ services:
     cgroup: host
     working_dir: /repo
     volumes:
-      - ./:/repo:ro
-      - ./harness/out:/repo/harness/out
+      - ./:/repo:ro,z
+      - ./harness/out:/repo/harness/out:z
     environment:
       PYTHONPATH: /repo
       DB_URL: postgresql://aptos:aptos@postgres:5432/aptos

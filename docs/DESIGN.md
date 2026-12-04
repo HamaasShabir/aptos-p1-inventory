@@ -81,16 +81,18 @@ Tx A runs three steps in one transaction:
 
 1. Insert the key row as IN_PROGRESS.
 2. Move the reservation HELD→IN_CHECKOUT if `expires_at > now()`. Otherwise return 409.
-3. Insert the order and the saga, with step RESERVED and owner = me.
+3. Insert the order and the saga, with step RESERVED and a new owner token.
 
 Every step change goes through `transition()`, one transaction:
 
 ```sql
 UPDATE sagas SET step = $new, lease_until = now() + $lease
-WHERE order_id = $1 AND step = $expected AND owner = $me;
+WHERE order_id = $1 AND step = $expected AND owner = $my_token;
 ```
 
-`first_psp_attempt_at` is set once and never reset. The same transaction applies the stock effects and updates `orders.status` and `saga_log`. On a terminal step it also stores the idempotency response. If the update touches 0 rows, this replica has lost ownership and stops. `(step, owner)` is the fencing token, and the heartbeat is guarded the same way.
+`first_psp_attempt_at` is set once and never reset. The same transaction applies the stock effects and updates `orders.status` and `saga_log`. On a terminal step it also stores the idempotency response. If the update touches 0 rows, this acquisition has lost ownership and stops.
+
+`owner` is a fencing token, fresh for every acquisition: Tx A and each recovery claim write `"<replica>:<8 random hex>"`, and every guarded write (transition, heartbeat, park) compares with that exact token. So even two coroutines in one process, or a restarted replica with the same name, can never both pass the guard; the step guard is a second check, not the only one. `saga_log.actor` records the token.
 
 | Step | Action | Next |
 |---|---|---|
@@ -103,7 +105,8 @@ WHERE order_id = $1 AND step = $expected AND owner = $me;
 - **Terminal steps:** CONFIRMED, PAYMENT_DECLINED, FAILED_REFUNDED and MANUAL_REVIEW. MANUAL_REVIEW keeps the stock held and flags the order. The harness fails if any exist.
 - **PARK:** a guarded update sets `owner = NULL` and `lease_until = now() + backoff`. The backoff is the time already waited since the first charge, clamped to 1–10 s, so it roughly doubles without a counter. The handler returns 202 and recovery takes over.
 - **Releases:** decline and refund release buckets only if the guarded `IN_CHECKOUT → RELEASED` update touched a row; otherwise the stock was already released.
-- **PSP calls:** no DB connection is held across a PSP call. The lease is renewed just before it.
+- **PSP calls:** no DB connection is held across a PSP call. The lease is renewed just before it, and each call has one total time budget (`PAYMENT_TIMEOUT_S`, connection wait included).
+- **Refused release:** if a decline or refund finds a bucket holding less reserved stock than the lines say (corruption), retrying cannot help. The transaction rolls back, the saga goes to MANUAL_REVIEW with the stock still held, and an ERROR is logged.
 - **Refunds:** only when a sell guard fails. A transient DB error leaves the saga at PAID.
 - **HTTP:** 201 confirmed, 402 declined, 409 conflict or FAILED_REFUNDED, 404 unknown reservation, 202 unknown, parked or manual review. order_id is in the body whenever an order exists.
 - **Final answer:** the terminal transition finds the key row by `resource_id = order_id` (unique per checkout order). A 409 for a second key keeps `resource_id` NULL, so it is never overwritten.
@@ -125,7 +128,7 @@ Releasing on NOT_FOUND would be wrong. NOT_FOUND means "not recorded yet", and t
 
 Persisted: the saga row (with the first PSP attempt time), reservation_lines, order_id (the PSP and refund key) and saga_log.
 
-Every second, each replica claims up to 50 non-terminal sagas with `lease_until < now()` (`FOR UPDATE SKIP LOCKED`). It resumes each one from its persisted step. SKIP LOCKED is only for throughput; the guarded transition is what gives exclusivity. `attempts` counts only takeovers from a non-NULL owner, so waking a parked saga is not one. A takeover also writes a saga_log row with `from_step = to_step`. Claimed sagas are driven concurrently, so slow PSP calls cannot outlive the later leases in a batch.
+Every second, each replica claims up to 50 non-terminal sagas with `lease_until < now()` (`FOR UPDATE SKIP LOCKED`), under a new owner token. It resumes each one from its persisted step. SKIP LOCKED is only for throughput; the guarded transition is what gives exclusivity. `attempts` counts only takeovers from a non-NULL owner, so waking a parked saga is not one. A takeover also writes a saga_log row with `from_step = to_step`. Claimed sagas are driven concurrently, so slow PSP calls cannot outlive the later leases in a batch.
 
 Execution is at-least-once, and every effect is idempotent: deduped by the client key, the guarded transition, or order_id at the PSP. So resuming twice is safe.
 
@@ -186,6 +189,7 @@ The last two are claims about swapping one node for another, not about every pos
 | `in_sell_tx`; transient DB error after PAID | Rollback. The saga stays PAID and recovery retries. No refund. |
 | `after_refunding`, `after_refund_response` | Refund again (idempotent), then a guarded release. |
 | Corrupt stock row during expiry | Only that reservation stays HELD; the invariant checker reports it. 200 or more such rows would fill the batch and stall expiry. |
+| Corrupt stock row during decline or refund | MANUAL_REVIEW, stock held, ERROR logged; no retry loop. |
 | Sweeper vs checkout | The row lock orders them. Whichever goes second finds the reservation no longer HELD. |
 | Slow replica | Its next guarded write touches 0 rows, so it stops. |
 | PSP down | PARK with 1–10 s backoff, then MANUAL_REVIEW after 120 s. |

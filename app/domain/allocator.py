@@ -188,25 +188,59 @@ def allocate(
         return Allocation(picks=[], unfilled_sku=short)
     distance, nearest_first = _distances(snapshot, coords, ship_to)
 
-    # 1. Split pre-pass. Its nodes are in every plan, so a line they can also supply in full
-    #    is free (no extra shipment, no extra metres) and leaves the search.
+    split, fixed, remaining = _split_prepass(lines, snapshot, nearest_first)
+    kept, dominated_by = _drop_dominated(_candidates(remaining, snapshot, nearest_first))
+    candidates = [[node for node, mask in kept.items() if mask >> i & 1] for i in range(len(remaining))]
+
+    greedy = _greedy_picks(lines, snapshot, nearest_first)
+    greedy_key = plan_key({pick.node_id for pick in greedy}, distance)
+
+    search = _Search(kept, candidates, distance, fixed, max_expansions, started + budget_ms / 1000)
+    k_optimal, found = _deepen(search, len(remaining), fixed, greedy_key)
+
+    from_greedy = found is None or greedy_key < plan_key(found, distance)
+    plan_nodes = set(greedy_key[2] if from_greedy else found)
+    picks = _assign(lines, snapshot, plan_nodes, split, nearest_first)
+    stats = _search_stats(search, k_optimal, started, split)
+    chosen, rejected, greedy_summary = explain(
+        lines, snapshot, safety or {}, distance, picks, greedy, dominated_by, stats, from_greedy
+    )
+    return Allocation(picks, None, chosen, rejected, greedy_summary, stats)
+
+
+def _split_prepass(lines, snapshot, nearest_first) -> tuple[list[Pick], list[str], list[tuple[str, int]]]:
+    """Step 1: (split picks, their nodes, the lines left for the search).
+
+    The split nodes are in every plan, so a line they can also supply in full is free
+    (no extra shipment, no extra metres) and leaves the search.
+    """
     split = _split_picks(lines, snapshot, nearest_first)
     fixed = sorted({pick.node_id for pick in split})
-    split_skus = sorted({pick.sku for pick in split})
+    split_skus = {pick.sku for pick in split}
     remaining = [
         (sku, qty) for sku, qty in sorted(lines)
         if sku not in split_skus and not any(snapshot[node].get(sku, 0) >= qty for node in fixed)
     ]
+    return split, fixed, remaining
 
-    # 2. Candidates: nodes that supply at least one remaining line in full.
+
+def _candidates(remaining, snapshot, nearest_first) -> dict[str, int]:
+    """Step 2: {node: bitmask of the remaining lines it supplies in full}, nearest first.
+    Nodes that supply none of them are left out."""
     cover = {}
     for node in nearest_first:
         mask = sum(1 << i for i, (sku, qty) in enumerate(remaining) if snapshot[node].get(sku, 0) >= qty)
         if mask:
             cover[node] = mask
+    return cover
 
-    # 3. Dominance. Walking nearest first, every kept node is earlier on (metres, id), so
-    #    drop a node when a kept one supplies all its lines. Equal nodes: the first one stays.
+
+def _drop_dominated(cover: dict[str, int]) -> tuple[dict[str, int], dict[str, str]]:
+    """Step 3: (kept nodes, {dropped node: the node that dominates it}).
+
+    cover is nearest first, so every kept node is earlier on (metres, id): drop a node
+    when a kept one supplies all its lines. Of two equal nodes, the first one stays.
+    """
     kept, dominated_by = {}, {}
     for node, mask in cover.items():
         better = next((other for other, other_mask in kept.items() if mask & ~other_mask == 0), None)
@@ -214,18 +248,19 @@ def allocate(
             kept[node] = mask
         else:
             dominated_by[node] = better
-    candidates = [[node for node, mask in kept.items() if mask >> i & 1] for i in range(len(remaining))]
+    return kept, dominated_by
 
-    greedy = _greedy_picks(lines, snapshot, nearest_first)
-    greedy_key = plan_key({pick.node_id for pick in greedy}, distance)
 
-    # 4-7. Iterative deepening: the first level searched to the end that reached a cover
-    #      has the fewest possible shipments.
-    search = _Search(kept, candidates, distance, fixed, max_expansions, started + budget_ms / 1000)
-    # With no remaining line, the fixed nodes alone are the plan and there is nothing to search.
-    k_optimal = len(fixed) if not remaining else None
-    found = tuple(fixed) if not remaining else None
-    for k in range(1, len(remaining) + 1):
+def _deepen(search: _Search, line_count: int, fixed: list[str], greedy_key) -> tuple[int | None, tuple | None]:
+    """Steps 4-7, iterative deepening: (k_optimal, best plan found).
+
+    The first level searched to the end that reached a cover has the fewest possible
+    shipments. With no line left to search, the fixed nodes alone are the plan.
+    """
+    if line_count == 0:
+        return len(fixed), tuple(fixed)
+    k_optimal, found = None, None
+    for k in range(1, line_count + 1):
         shipments = len(fixed) + k
         search.level(k, greedy_key[1:] if greedy_key[0] == shipments else None)
         if search.improved:
@@ -235,22 +270,18 @@ def allocate(
         if search.found_leaf:
             k_optimal = shipments
             break
+    return k_optimal, found
 
-    from_greedy = found is None or greedy_key < plan_key(found, distance)
-    plan_nodes = set(greedy_key[2] if from_greedy else found)
-    picks = _assign(lines, snapshot, plan_nodes, split, nearest_first)
-    stats = {
+
+def _search_stats(search: _Search, k_optimal: int | None, started: float, split: list[Pick]) -> dict:
+    return {
         "k_optimal": k_optimal,
         "expansions": search.expansions,
         "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
         "bound_hit": search.out_of_budget,
         "reasons_exact": not search.out_of_budget,
-        "split_lines": split_skus,
+        "split_lines": sorted({pick.sku for pick in split}),
     }
-    chosen, rejected, greedy_summary = explain(
-        lines, snapshot, safety or {}, distance, picks, greedy, dominated_by, stats, from_greedy
-    )
-    return Allocation(picks, None, chosen, rejected, greedy_summary, stats)
 
 
 def explain(
@@ -273,14 +304,24 @@ def explain(
     search["reasons_exact"] is false when the search budget ran out (bound_hit): the
     plan is then not proven best, so a longer_distance reason in particular may be wrong.
     """
-    wanted = dict(lines)
-    split_skus = search["split_lines"]
     plan = sorted({pick.node_id for pick in picks}, key=lambda node: (distance[node], node))
     shipped = {node: [pick for pick in picks if pick.node_id == node] for node in plan}
+    chosen = _chosen_rows(plan, shipped, distance, search, from_greedy)
+    split_skus = search["split_lines"]
+    swappable = [node for node in plan if not any(pick.sku in split_skus for pick in shipped[node])]
+    rejected = [
+        {"node": node, "distance_km": km(distance[node])}
+        | _rejection(node, dict(lines), snapshot, safety, split_skus, dominated_by, swappable, shipped)
+        for node in sorted(set(snapshot) - set(plan), key=lambda node: (distance[node], node))
+    ]
+    return chosen, rejected, _greedy_summary(greedy_picks, distance)
+
+
+def _chosen_rows(plan: list[str], shipped: dict, distance: dict[str, int], search: dict, from_greedy: bool) -> list:
     plan_m = sum(distance[node] for node in plan)
 
     def why(node: str) -> str:
-        split_here = [pick.sku for pick in shipped[node] if pick.sku in split_skus]
+        split_here = [pick.sku for pick in shipped[node] if pick.sku in search["split_lines"]]
         if split_here:
             return f"split line {', '.join(split_here)}: no single node can supply it, so it is filled nearest-first"
         if from_greedy and search["bound_hit"]:
@@ -289,7 +330,7 @@ def explain(
             return "best plan found before the search budget ran out"
         return f"optimal plan: fewest shipments ({len(plan)}), then shortest total distance ({km(plan_m)} km)"
 
-    chosen = [
+    return [
         {
             "node": node,
             "distance_km": km(distance[node]),
@@ -299,37 +340,37 @@ def explain(
         for node in plan
     ]
 
-    def supplies(node: str, sku: str) -> bool:
-        return snapshot[node].get(sku, 0) >= wanted[sku]
+
+def _rejection(
+    node: str, wanted: dict[str, int], snapshot, safety, split_skus: list[str],
+    dominated_by: dict[str, str], swappable: list[str], shipped: dict,
+) -> dict:
+    """The reason (and its by / instead_of) why one node that does not ship was not used."""
+    def supplies(candidate: str, sku: str) -> bool:
+        return snapshot[candidate].get(sku, 0) >= wanted[sku]
 
     whole_lines = [sku for sku in sorted(wanted) if sku not in split_skus]
-    swappable = [node for node in plan if not any(pick.sku in split_skus for pick in shipped[node])]
-    rejected = []
-    for node in sorted(set(snapshot) - set(plan), key=lambda node: (distance[node], node)):
-        row = {"node": node, "distance_km": km(distance[node])}
-        if not any(supplies(node, sku) for sku in whole_lines):
-            protected = any(
-                snapshot[node].get(sku, 0) < qty <= snapshot[node].get(sku, 0) + safety.get(node, {}).get(sku, 0)
-                for sku, qty in sorted(wanted.items())
-            )
-            row["reason"] = "safety_stock_protected" if protected else "insufficient_sellable"
-        elif node in dominated_by:
-            row |= {"reason": "dominated", "by": dominated_by[node]}
-        else:
-            target = next(
-                (other for other in swappable if all(supplies(node, pick.sku) for pick in shipped[other])),
-                None,
-            )
-            if target is None:
-                row["reason"] = "more_shipments"
-            else:
-                row |= {"reason": "longer_distance", "instead_of": target}
-        rejected.append(row)
+    if not any(supplies(node, sku) for sku in whole_lines):
+        protected = any(
+            snapshot[node].get(sku, 0) < qty <= snapshot[node].get(sku, 0) + safety.get(node, {}).get(sku, 0)
+            for sku, qty in sorted(wanted.items())
+        )
+        return {"reason": "safety_stock_protected" if protected else "insufficient_sellable"}
+    if node in dominated_by:
+        return {"reason": "dominated", "by": dominated_by[node]}
+    target = next(
+        (other for other in swappable if all(supplies(node, pick.sku) for pick in shipped[other])),
+        None,
+    )
+    if target is None:
+        return {"reason": "more_shipments"}
+    return {"reason": "longer_distance", "instead_of": target}
 
+
+def _greedy_summary(greedy_picks: list[Pick], distance: dict[str, int]) -> dict:
     greedy_nodes = sorted({pick.node_id for pick in greedy_picks})
-    greedy = {
+    return {
         "nodes": greedy_nodes,
         "shipments": len(greedy_nodes),
         "distance_km": km(sum(distance[node] for node in greedy_nodes)),
     }
-    return chosen, rejected, greedy

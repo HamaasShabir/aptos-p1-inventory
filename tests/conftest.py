@@ -8,7 +8,7 @@ import pytest
 from harness import datagen
 
 DB_URL = os.getenv("DB_URL", datagen.DEFAULT_DB_URL)
-BASE_URL = os.getenv("BASE_URL", "http://localhost:8080")
+BASE_URL = os.getenv("BASE_URL", datagen.DEFAULT_BASE_URL)
 
 
 @pytest.fixture

@@ -130,6 +130,11 @@ async def transitions(pool, order_id: str) -> list[tuple]:
     return [tuple(row) for row in rows]
 
 
+def replica_of(owner: str) -> str:
+    """Owner tokens are "<replica>:<8 hex>", one per acquisition of a saga."""
+    return owner.split(":")[0]
+
+
 async def details(pool, order_id: str) -> list[dict]:
     rows = await pool.fetch("SELECT detail FROM saga_log WHERE order_id = $1 ORDER BY id", order_id)
     return [json.loads(row["detail"]) for row in rows]

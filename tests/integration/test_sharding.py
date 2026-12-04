@@ -180,6 +180,10 @@ async def test_shrinking_keeps_rows_that_hold_reserved_or_sold(client, pool, loa
         await pool.execute(
             "INSERT INTO reservation_lines VALUES ($1, 'A', 'N1', $2, $3)", reservation, shard, qty,
         )
+        await pool.execute(  # the checker compares the lines' nodes with the decision's
+            "INSERT INTO allocation_decisions VALUES ($1, '[{\"node\": \"N1\"}]', '[]', '{}', '{}')",
+            reservation,
+        )
         column = "reserved" if status == "HELD" else "sold"
         await pool.execute(
             f"UPDATE stock_buckets SET available = available - $2, {column} = {column} + $2"
