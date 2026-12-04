@@ -31,6 +31,7 @@ harness/out/*
 !harness/out/README.md
 !harness/out/hot_sku.md
 !harness/out/alloc_bench.md
+!harness/out/run_summary.md
 
 # OS / editors / build
 .DS_Store

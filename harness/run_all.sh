@@ -6,7 +6,10 @@
 #   bash harness/run_all.sh          real TTL (300 s), 5,000 checkouts, replica down 20 s
 #   FAST=1 bash harness/run_all.sh   TTL 20 s, 1,000 checkouts, replica down 8 s
 #
-# Overrides: N, CONCURRENCY, SEED, DOWN_S, KILL_AFTER_ORDERS, KILL_AT_S, PYTHON.
+# N counts shoppers: 70% express checkout, 20% reserve then checkout, 10% reserve and
+# abandon. In full mode the abandoned holds expire after 300 s, so the run takes ~6 min.
+#
+# Overrides: N, CONCURRENCY, SEED, DOWN_S, KILL_AFTER_ORDERS, KILL_AFTER_HELD, KILL_AT_S, PYTHON.
 # WARNING: it starts with `docker compose down -v`, which deletes the database.
 set -u -o pipefail
 
@@ -22,9 +25,11 @@ SEED="${SEED:-42}"
 CONCURRENCY="${CONCURRENCY:-300}"
 KILL_SERVICE=app1
 QUIET_LIMIT_S=360
-# The kill comes at about T+10 s, but sooner once this many orders exist: the flash stock
-# sells out within seconds, and a kill after that would find no checkout saga to interrupt.
+# The kill comes as soon as this many orders AND this many HELD reservations exist (T+10 s
+# at the latest, which then fails row 4): the flash stock sells out within seconds, and a
+# kill after that would find no checkout saga and no hold in progress to interrupt.
 KILL_AFTER_ORDERS="${KILL_AFTER_ORDERS:-150}"
+KILL_AFTER_HELD="${KILL_AFTER_HELD:-50}"
 KILL_AT_S="${KILL_AT_S:-10}"
 if [ "${FAST:-0}" = "1" ]; then
     MODE=fast; TTL=20; N="${N:-1000}"; DOWN_S="${DOWN_S:-8}"
@@ -37,7 +42,7 @@ unset TEST_MODE CRASH_AT DB_POOL_SIZE FORCE_OUTCOME
 export RESERVATION_TTL_S="$TTL" SEED
 
 mkdir -p "$LOGS"
-rm -f "$LOGS"/*.log "$SUMMARY" "$OUT/results.jsonl" "$OUT/load_stats.json"
+rm -f "$LOGS"/*.log "$OUT/results.jsonl" "$OUT/load_stats.json"  # the committed summary stays until replaced
 
 step() { echo; echo "== $(date '+%H:%M:%S') $*"; }
 die() { echo "run_all: $*" >&2; exit 1; }
@@ -63,13 +68,14 @@ run psp_reset curl -fsS -X POST http://127.0.0.1:9000/reset \
     -H 'Content-Type: application/json' -d '{"force_outcome": null}' || die "PSP reset failed"
 echo
 
-step "load: $N express checkouts, concurrency $CONCURRENCY (in the background)"
+step "load: $N shoppers, concurrency $CONCURRENCY (in the background)"
 "$PYTHON" -m harness.load_checkout --n "$N" --concurrency "$CONCURRENCY" --seed "$SEED" \
     >"$LOGS/load.log" 2>&1 &
 LOAD_PID=$!
 
-step "kill $KILL_SERVICE once $KILL_AFTER_ORDERS orders exist (at the latest after $KILL_AT_S s), down $DOWN_S s"
-run trigger "$PYTHON" harness/invariant_checker.py --wait-orders "$KILL_AFTER_ORDERS" --timeout "$KILL_AT_S"
+step "kill $KILL_SERVICE at $KILL_AFTER_ORDERS orders and $KILL_AFTER_HELD HELD reservations, down $DOWN_S s"
+run trigger "$PYTHON" harness/invariant_checker.py --wait-orders "$KILL_AFTER_ORDERS" \
+    --wait-held "$KILL_AFTER_HELD" --timeout "$KILL_AT_S"
 run chaos bash "$ROOT/harness/chaos_kill.sh" "$KILL_SERVICE" "$DOWN_S"
 CHAOS_RC=$?
 # KILL_EPOCH: just before the kill (recovery time is counted from here).
@@ -85,10 +91,11 @@ cat "$LOGS/load.log"
 run midrun "$PYTHON" -m harness.load_checkout --kill-report "$DEAD_EPOCH"
 
 step "wait until nothing is reserved and no saga is open (limit $QUIET_LIMIT_S s from the kill)"
-run quiet "$PYTHON" harness/invariant_checker.py --wait-quiet "$QUIET_LIMIT_S" --since "$KILL_EPOCH" --killed "$KILL_SERVICE"
+run quiet "$PYTHON" harness/invariant_checker.py --wait-quiet "$QUIET_LIMIT_S" --since "$KILL_EPOCH" \
+    --killed "$KILL_SERVICE" --results "$OUT/results.jsonl"
 
 step "invariants, safety stock and charge reconciliation"
-run invariants "$PYTHON" harness/invariant_checker.py
+run invariants "$PYTHON" harness/invariant_checker.py --results "$OUT/results.jsonl"
 
 step "idempotency replay"
 run idem "$PYTHON" -m harness.idem_replay --seed "$SEED"
@@ -138,7 +145,7 @@ row 3 "Idempotent replay: no new orders, same answers" "$RESULT" "$DETAIL"
 
 ROW4=PASS
 EVIDENCE=""
-for source in quiet:quiet midrun:midrun dod4:invariants load:load; do
+for source in quiet:quiet trigger:trigger midrun:midrun dod4:invariants load:load; do
     get "${source%%:*}" "${source##*:}"
     [ "$RESULT" = PASS ] || ROW4=FAIL
     EVIDENCE="$EVIDENCE${EVIDENCE:+; }$DETAIL"
@@ -164,7 +171,7 @@ block() { # block <title> <file> : a fenced copy of a log, without the SUMMARY l
 {
     echo "# Harness run summary"
     echo
-    echo "$MODE mode: $N checkouts, concurrency $CONCURRENCY, seed $SEED, RESERVATION_TTL_S=$TTL."
+    echo "$MODE mode: $N shoppers, concurrency $CONCURRENCY, seed $SEED, RESERVATION_TTL_S=$TTL."
     echo "Finished $(date -u '+%Y-%m-%dT%H:%M:%SZ'). Verdict: $VERDICT."
     echo
     echo "$TABLE"

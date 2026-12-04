@@ -16,11 +16,21 @@ make check    # stock, order and payment invariants (run when the system is quie
 ## Proof run
 
 ```sh
-make harness        # real TTL (300 s), 5,000 checkouts, one replica killed for 20 s
-make harness-fast   # TTL 20 s, 1,000 checkouts, replica down for 8 s
+make harness        # real TTL (300 s), 5,000 shoppers, one replica killed for 20 s; about 6 min
+make harness-fast   # TTL 20 s, 1,000 shoppers, replica down for 8 s; about 1 min
 ```
 
-Both start with `docker compose down -v`, so they **delete the database**. `harness/run_all.sh` then seeds the flash scenario (50 SKUs, 1,200 units), sends express checkouts through nginx at concurrency 300, kills app1 with SIGKILL in the middle (once 150 orders exist, at the latest after 10 s), and runs the checks: stock invariants, safety stock, PSP charge reconciliation, recovery time, idempotent replay, split rate against greedy, and the explanation API. It prints one PASS/FAIL row per item, writes `harness/out/run_summary.md` and exits non-zero on any FAIL. Step logs are in `harness/out/logs/`.
+Both start with `docker compose down -v`, so they **delete the database**. `harness/run_all.sh` then seeds the flash scenario (50 SKUs, 1,200 units) and sends shoppers through nginx at concurrency 300:
+
+| Flow | Share | Requests |
+|---|---|---|
+| express | 70% | `POST /checkout` with the cart |
+| two_step | 20% | `POST /reservations`, a random 0–2 s pause, then `POST /checkout {reservation_id}` with its own key |
+| abandoned | 10% | `POST /reservations`, never checked out |
+
+It kills app1 with SIGKILL while the load runs, as soon as 150 orders and 50 HELD reservations exist (if that does not happen within 10 s, it kills anyway and the recovery row fails). Then it waits until nothing is reserved and every saga is final; in the full run that includes the abandoned holds expiring after 300 s. The checks cover stock invariants, safety stock, PSP charge reconciliation, recovery time, idempotent replay, split rate against greedy, and the explanation API.
+
+It prints one PASS/FAIL row per item and exits non-zero on any FAIL. The report goes to `harness/out/run_summary.md`, which is committed as the record of the latest proof run; either target overwrites it, so run `make harness` last before committing. Step logs are in `harness/out/logs/`.
 
 The pieces also run on their own from the repo root: `python -m harness.load_checkout`, `python -m harness.idem_replay`, `bash harness/chaos_kill.sh app1 20`.
 

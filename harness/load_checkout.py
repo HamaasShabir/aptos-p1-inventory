@@ -1,17 +1,24 @@
-"""Load: N express checkouts through nginx, each one followed to a final answer.
+"""Load: N shoppers through nginx, each one followed to a final answer.
 
-Behaves like a real client. Every checkout has its own Idempotency-Key. On a connection
+Three kinds of shopper (exact proportions, shuffled with the seed):
+  express    70%  POST /checkout with the cart
+  two_step   20%  POST /reservations, think 0-2 s, then POST /checkout {reservation_id}
+                  with a second key
+  abandoned  10%  POST /reservations and never check out; the hold must expire by itself
+
+Behaves like a real client. Every request has its own Idempotency-Key. On a connection
 error, a 502/503/504 or a 15 s timeout it sends the same body with the SAME key again
 (at most 8 retries, exponential backoff with jitter), which is how a client survives a
 replica being killed. A 202 is then followed with GET /orders/{id} until the order is final.
 
-Writes harness/out/results.jsonl (one line per key) and harness/out/load_stats.json.
-Exits 1 if any checkout never got a proper final answer.
+Writes harness/out/results.jsonl (one line per key, with its flow) and
+harness/out/load_stats.json. Exits 1 if any request never got a proper final answer.
 
 Run from the repo root (`make seed SCENARIO=flash` first):
     python -m harness.load_checkout [--n 5000] [--concurrency 300] [--seed 42]
+        [--two-step-pct 20] [--abandoned-pct 10]
 `--kill-report EPOCH` sends nothing: it reads the last run's results and says how many
-checkouts were in flight at that moment, so a harness can prove a kill hit mid-run.
+requests were in flight at that moment, so a harness can prove a kill hit mid-run.
 """
 import argparse
 import asyncio
@@ -44,13 +51,17 @@ CONNECTIONS_PER_CLIENT = 20
 POLL_INTERVAL_S = 0.5
 POLL_LIMIT_S = 360
 TERMINAL = ("CONFIRMED", "PAYMENT_DECLINED", "FAILED_REFUNDED", "MANUAL_REVIEW")
-# The ways an express checkout may properly end. Anything else (an unexpected HTTP code,
-# GAVE_UP, UNSETTLED) means a client was left without an answer.
-ANSWERED = (*TERMINAL, "OUT_OF_STOCK", "RESERVATION_EXPIRED")
+FLOWS = ("express", "two_step", "abandoned")
+TWO_STEP_PCT = 20
+ABANDONED_PCT = 10
+MAX_THINK_S = 2.0  # a two_step shopper waits this long at most before checking out
+# The ways a request may properly end (HELD: a reservation was made). Anything else (an
+# unexpected HTTP code, GAVE_UP, UNSETTLED) means a client was left without an answer.
+ANSWERED = (*TERMINAL, "HELD", "OUT_OF_STOCK", "RESERVATION_EXPIRED")
 
 
 def make_carts(rng: random.Random, count: int) -> list[dict]:
-    """Express checkout bodies: 1-3 different SKUs, qty 1-2, ship-to near Bengaluru."""
+    """Cart bodies: 1-3 different SKUs, qty 1-2, ship-to near Bengaluru."""
     skus = [sku for sku, _price in datagen.flash(random.Random(0))[1]]  # the ids never vary
     carts = []
     for i in range(count):
@@ -58,6 +69,15 @@ def make_carts(rng: random.Random, count: int) -> list[dict]:
         lat, lon = datagen.random_point(rng)
         carts.append({"cart_id": f"load-{i}", "lines": lines, "ship_to": {"lat": lat, "lon": lon}})
     return carts
+
+
+def make_flows(rng: random.Random, count: int, two_step_pct: int, abandoned_pct: int) -> list[tuple[str, float]]:
+    """(flow, think seconds) for each shopper: exact proportions, in a shuffled order."""
+    two_step = round(count * two_step_pct / 100)
+    abandoned = round(count * abandoned_pct / 100)
+    flows = ["express"] * (count - two_step - abandoned) + ["two_step"] * two_step + ["abandoned"] * abandoned
+    rng.shuffle(flows)
+    return [(flow, rng.uniform(0, MAX_THINK_S) if flow == "two_step" else 0.0) for flow in flows]
 
 
 async def send(client: httpx.AsyncClient, path: str, key: str, body: dict):
@@ -80,10 +100,10 @@ async def send(client: httpx.AsyncClient, path: str, key: str, body: dict):
         await asyncio.sleep(delay * random.uniform(0.5, 1.0))
 
 
-def classify(code: int, body: dict) -> str:
-    """The checkout's outcome as one word."""
+def classify(path: str, code: int, body: dict) -> str:
+    """The answer to a POST as one word."""
     if code == 201:
-        return "CONFIRMED"
+        return "HELD" if path == "/reservations" else "CONFIRMED"
     if code == 402:
         return "PAYMENT_DECLINED"
     if code == 202:
@@ -107,29 +127,54 @@ async def follow_order(client: httpx.AsyncClient, order_id: str) -> str:
     return "UNSETTLED"
 
 
-async def run_one(client: httpx.AsyncClient, slots: asyncio.Semaphore, key: str, cart: dict) -> dict:
-    """One checkout from first send to final state."""
-    async with slots:  # `concurrency` limits checkouts in flight, not order polling
-        sent_at, started = time.time(), time.monotonic()
-        response, causes = await send(client, "/checkout", key, cart)
-        answered_at, latency_ms = time.time(), (time.monotonic() - started) * 1000
+async def request(
+    client: httpx.AsyncClient, shopper: int, flow: str, path: str, key: str, body: dict
+) -> dict:
+    """One POST, retried until a replica answers: the results.jsonl line for its key."""
+    sent_at, started = time.time(), time.monotonic()
+    response, causes = await send(client, path, key, body)
     record = {
-        "key": key, "cart": cart, "attempts": len(causes) + (response is not None),
-        "retry_causes": causes, "first_status": None, "first_body": None,
-        "final_status": "GAVE_UP", "order_id": None,
-        "latency_ms": round(latency_ms, 1), "sent_at": sent_at, "answered_at": answered_at,
+        "shopper": shopper, "flow": flow, "path": path, "key": key, "body": body,
+        "attempts": len(causes) + (response is not None), "retry_causes": causes,
+        "first_status": None, "first_body": None, "final_status": "GAVE_UP",
+        "order_id": None, "reservation_id": body.get("reservation_id"),
+        "latency_ms": round((time.monotonic() - started) * 1000, 1),
+        "sent_at": sent_at, "answered_at": time.time(),
     }
     if response is None:
         return record
     try:
-        body = response.json()
+        answer = response.json()
     except ValueError:
-        body = {}
-    record |= {"first_status": response.status_code, "first_body": response.text,
-               "order_id": body.get("order_id"), "final_status": classify(response.status_code, body)}
-    if record["final_status"] == "PENDING":
-        record["final_status"] = await follow_order(client, record["order_id"])
+        answer = {}
+    record |= {
+        "first_status": response.status_code, "first_body": response.text,
+        "final_status": classify(path, response.status_code, answer),
+        "order_id": answer.get("order_id"),
+        "reservation_id": answer.get("reservation_id", record["reservation_id"]),
+    }
     return record
+
+
+async def shop(
+    client: httpx.AsyncClient, slots: asyncio.Semaphore, shopper: int, flow: str, think_s: float,
+    key: str, cart: dict,
+) -> list[dict]:
+    """One shopper from first send to final state. Returns one record per key used."""
+    # `concurrency` limits shoppers in progress, think time included (queueing again after
+    # thinking would put the checkout behind every shopper not yet started). Not polling.
+    async with slots:
+        if flow == "express":
+            records = [await request(client, shopper, flow, "/checkout", key, cart)]
+        else:
+            records = [await request(client, shopper, flow, "/reservations", f"{key}-reserve", cart)]
+            if flow == "two_step" and records[0]["final_status"] == "HELD":
+                await asyncio.sleep(think_s)
+                body = {"reservation_id": records[0]["reservation_id"]}
+                records.append(await request(client, shopper, flow, "/checkout", key, body))
+    if records[-1]["final_status"] == "PENDING":
+        records[-1]["final_status"] = await follow_order(client, records[-1]["order_id"])
+    return records
 
 
 def percentiles(values: list[float]) -> dict:
@@ -137,16 +182,27 @@ def percentiles(values: list[float]) -> dict:
     return {"p50": cuts[49], "p95": cuts[94], "p99": cuts[98], "max": max(values)}
 
 
+def outcomes_by_flow(records: list[dict]) -> dict[str, dict[str, int]]:
+    """{flow: {how the shopper ended: count}}. A shopper ends as their last request did."""
+    last = {record["shopper"]: record for record in records}  # records are in sending order
+    counts = {flow: Counter() for flow in FLOWS}
+    for record in last.values():
+        counts[record["flow"]][record["final_status"]] += 1
+    return {flow: dict(counter) for flow, counter in counts.items()}
+
+
 def summarise(records: list[dict], started_at: float, total_s: float) -> dict:
     answering_s = max(r["answered_at"] for r in records) - started_at
     causes = Counter(cause for r in records for cause in r["retry_causes"])
+    shoppers = len({r["shopper"] for r in records})
     return {
-        "checkouts": len(records),
-        "final_status": dict(sorted(Counter(r["final_status"] for r in records).items())),
+        "shoppers": shoppers,
+        "requests": len(records),
+        "by_flow": outcomes_by_flow(records),
         "first_answer_202": sum(r["first_status"] == 202 for r in records),
         "answering_s": round(answering_s, 1),
         "total_s": round(total_s, 1),
-        "throughput_per_s": round(len(records) / answering_s, 1),
+        "shoppers_per_s": round(shoppers / answering_s, 1),
         "latency_ms": percentiles([r["latency_ms"] for r in records]),
         "client_retries": sum(causes.values()),
         "keys_retried": sum(bool(r["retry_causes"]) for r in records),
@@ -156,15 +212,26 @@ def summarise(records: list[dict], started_at: float, total_s: float) -> dict:
     }
 
 
+def flow_table(by_flow: dict[str, dict[str, int]]) -> list[str]:
+    statuses = sorted({status for counts in by_flow.values() for status in counts})
+    header = f"{'how the shopper ended':<24}" + "".join(f"{flow:>11}" for flow in FLOWS) + f"{'total':>8}"
+    rows = [
+        (status, [by_flow[flow].get(status, 0) for flow in FLOWS]) for status in statuses
+    ]
+    rows.append(("all shoppers", [sum(by_flow[flow].values()) for flow in FLOWS]))
+    return [header] + [
+        f"{name:<24}" + "".join(f"{n:>11}" for n in counts) + f"{sum(counts):>8}" for name, counts in rows
+    ]
+
+
 def report(stats: dict) -> str:
     latency = stats["latency_ms"]
-    lines = ["final status              count"]
-    lines += [f"{status:<24}{count:>7}" for status, count in stats["final_status"].items()]
-    lines += [
-        f"checkouts                : {stats['checkouts']}",
-        f"first answers complete   : {stats['answering_s']} s ({stats['throughput_per_s']} checkouts/s)",
+    lines = flow_table(stats["by_flow"]) + [
+        "(HELD = reserved and then abandoned)",
+        f"shoppers / requests      : {stats['shoppers']} / {stats['requests']}",
+        f"first answers complete   : {stats['answering_s']} s ({stats['shoppers_per_s']} shoppers/s)",
         f"all orders final         : {stats['total_s']} s",
-        "latency ms (first send to first answer, retries included): "
+        "latency ms per request (send to first answer, retries included): "
         f"p50 {latency['p50']:.0f}  p95 {latency['p95']:.0f}  p99 {latency['p99']:.0f}  max {latency['max']:.0f}",
         f"client retries           : {stats['client_retries']} on {stats['keys_retried']} keys"
         f" {stats['retry_causes'] or ''}",
@@ -183,9 +250,10 @@ def make_clients(base_url: str, concurrency: int) -> list[httpx.AsyncClient]:
 
 
 async def run_load(args) -> list[dict]:
-    carts = make_carts(random.Random(args.seed), args.n)
+    rng = random.Random(args.seed)
+    carts = make_carts(rng, args.n)
+    flows = make_flows(rng, args.n, args.two_step_pct, args.abandoned_pct)
     run = uuid.uuid4().hex[:8]  # new keys every run, so a second run is not a replay of the first
-    keys = [f"load-{run}-{i}" for i in range(args.n)]
     slots = asyncio.Semaphore(args.concurrency)
     clients = make_clients(args.base_url, args.concurrency)
     OUT_DIR.mkdir(exist_ok=True)
@@ -193,13 +261,13 @@ async def run_load(args) -> list[dict]:
     try:
         with RESULTS_FILE.open("w") as out:
             tasks = [
-                run_one(clients[i % len(clients)], slots, key, cart)
-                for i, (key, cart) in enumerate(zip(keys, carts))
+                shop(clients[i % len(clients)], slots, i, flow, think_s, f"load-{run}-{i}", cart)
+                for i, (cart, (flow, think_s)) in enumerate(zip(carts, flows))
             ]
             for finished in asyncio.as_completed(tasks):
-                record = await finished
-                records.append(record)
-                out.write(json.dumps(record) + "\n")
+                for record in await finished:
+                    records.append(record)
+                    out.write(json.dumps(record) + "\n")
                 out.flush()
     finally:
         for client in clients:
@@ -212,19 +280,21 @@ def read_results(path: Path = RESULTS_FILE) -> list[dict]:
 
 
 def kill_report(kill_epoch: float) -> bool:
-    """True if checkouts were in flight when the kill happened."""
+    """True if requests were in flight when the kill happened."""
     records = read_results()
     in_flight = sum(r["sent_at"] <= kill_epoch < r["answered_at"] for r in records)
     waiting = sum(kill_epoch < r["answered_at"] for r in records)
     mid_run = in_flight > 0
-    print(f"SUMMARY midrun {'PASS' if mid_run else 'FAIL'} at the kill {in_flight} checkouts in flight,"
+    print(f"SUMMARY midrun {'PASS' if mid_run else 'FAIL'} at the kill {in_flight} requests in flight,"
           f" {waiting} of {len(records)} still to be answered")
     return mid_run
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--n", type=int, default=5000, help="number of checkouts")
+    parser.add_argument("--n", type=int, default=5000, help="number of shoppers")
+    parser.add_argument("--two-step-pct", type=int, default=TWO_STEP_PCT)
+    parser.add_argument("--abandoned-pct", type=int, default=ABANDONED_PCT)
     parser.add_argument("--concurrency", type=int, default=300)
     parser.add_argument("--seed", type=int, default=datagen.DEFAULT_SEED)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
@@ -233,7 +303,11 @@ def main() -> None:
     if args.kill_report is not None:
         sys.exit(0 if kill_report(args.kill_report) else 1)
 
-    print(f"load: {args.n} express checkouts, concurrency {args.concurrency}, seed {args.seed}", flush=True)
+    express_pct = 100 - args.two_step_pct - args.abandoned_pct
+    if min(express_pct, args.two_step_pct, args.abandoned_pct) < 0:
+        parser.error("--two-step-pct and --abandoned-pct must be at least 0 and add up to at most 100")
+    print(f"load: {args.n} shoppers ({express_pct}% express, {args.two_step_pct}% two_step,"
+          f" {args.abandoned_pct}% abandoned), concurrency {args.concurrency}, seed {args.seed}", flush=True)
     started_at, started = time.time(), time.monotonic()
     records = asyncio.run(run_load(args))
     stats = summarise(records, started_at, time.monotonic() - started)
@@ -241,7 +315,7 @@ def main() -> None:
     print(report(stats))
     ok = stats["unanswered"] == 0
     print(f"SUMMARY load {'PASS' if ok else 'FAIL'} {stats['unanswered']} of {len(records)}"
-          " checkouts left without a proper final answer")
+          " requests left without a proper final answer")
     sys.exit(0 if ok else 1)
 
 

@@ -6,17 +6,25 @@ snapshot, so a saga that moves in between would show up as a false FAIL.
 Checks are grouped by the definition-of-done (DoD) row they prove. Lines starting with
 SUMMARY are what harness/run_all.sh reads.
 
+--results harness/out/results.jsonl (after a load run, once quiet) adds the check that
+every reservation a shopper abandoned has expired.
+
 Other modes, used by run_all.sh:
-  --wait-orders N --timeout S   return as soon as N orders exist, or after S seconds
+  --wait-orders N --wait-held H --timeout S
+                                return as soon as N orders and H HELD reservations exist,
+                                or after S seconds
   --wait-quiet S --since EPOCH  wait until nothing is reserved and every saga is terminal,
-                                at most S seconds after EPOCH (--killed names the dead replica)
+                                at most S seconds after EPOCH (--killed names the dead
+                                replica; --results adds what was HELD at the kill)
   --explain-sample N            GET /orders/{id}/allocation for N CONFIRMED orders
 """
 import argparse
 import asyncio
+import json
 import random
 import sys
 import time
+from pathlib import Path
 
 import asyncpg
 import httpx
@@ -154,6 +162,30 @@ RECOVERY_CHECKS = [
 
 SQL_CHECKS_BY_DOD = {1: STOCK_CHECKS, 2: ALLOCATION_CHECKS, 4: RECOVERY_CHECKS}
 
+# DoD 1, after a load: $1 = reservations that shoppers made and then walked away from.
+# That their stock came back is what the per-bucket reserved check shows.
+ABANDONED_CHECK = "every abandoned reservation: EXPIRED, never ordered"
+ABANDONED_SQL = """
+    SELECT a.id, r.status, o.id AS order_id
+    FROM unnest($1::uuid[]) AS a(id)
+    LEFT JOIN reservations r ON r.id = a.id
+    LEFT JOIN orders o ON o.reservation_id = a.id
+    WHERE r.status IS DISTINCT FROM 'EXPIRED' OR o.id IS NOT NULL
+"""
+
+
+def abandoned_reservations(results: Path) -> list[str]:
+    """From the load's results: the ids of the reservations that were never checked out."""
+    records = [json.loads(line) for line in results.read_text().splitlines()]
+    return [r["reservation_id"] for r in records if r["flow"] == "abandoned" and r["final_status"] == "HELD"]
+
+
+async def abandoned_check(conn: asyncpg.Connection, ids: list[str]) -> tuple[str, list]:
+    rows = await conn.fetch(ABANDONED_SQL, ids)
+    if not ids:
+        rows = [{"problem": "the results hold no abandoned reservation, so nothing was proven"}]
+    return ABANDONED_CHECK, rows
+
 
 async def fetch_charges(payment_url: str) -> list[dict]:
     """Every charge the PSP knows: {key, status, amount, refunded}. key = order_id."""
@@ -193,7 +225,9 @@ async def payment_checks(conn: asyncpg.Connection, charges: list[dict]) -> list[
     ]
 
 
-async def run_checks_by_dod(db_url: str, payment_url: str) -> dict[int, list[tuple[str, list]]]:
+async def run_checks_by_dod(
+    db_url: str, payment_url: str, abandoned: list[str] | None = None
+) -> dict[int, list[tuple[str, list]]]:
     """{DoD row: [(check name, violating rows)]}. All database checks read one snapshot."""
     charges = await fetch_charges(payment_url)
     conn = await asyncpg.connect(db_url)
@@ -204,6 +238,8 @@ async def run_checks_by_dod(db_url: str, payment_url: str) -> dict[int, list[tup
                 for row, checks in SQL_CHECKS_BY_DOD.items()
             }
             results[2] += await payment_checks(conn, charges)
+            if abandoned is not None:
+                results[1].append(await abandoned_check(conn, abandoned))
     finally:
         await conn.close()
     return results
@@ -247,10 +283,14 @@ async def totals(db_url: str, payment_url: str) -> dict[int, str]:
     }
 
 
-async def check_all(db_url: str, payment_url: str) -> bool:
-    by_dod = await run_checks_by_dod(db_url, payment_url)
+async def check_all(db_url: str, payment_url: str, results_file: Path | None) -> bool:
+    abandoned = None if results_file is None else abandoned_reservations(results_file)
+    by_dod = await run_checks_by_dod(db_url, payment_url, abandoned)
     print_table([result for results in by_dod.values() for result in results])
     context = await totals(db_url, payment_url)
+    if abandoned is not None:
+        left = len(dict(by_dod[1])[ABANDONED_CHECK])
+        context[1] += f"; abandoned reservations: {len(abandoned)}, not EXPIRED: {left}"
     for row, results in by_dod.items():
         failed = [f"{name} ({len(rows)})" for name, rows in results if rows]
         detail = f"{len(results) - len(failed)}/{len(results)} checks; {context[row]}"
@@ -265,20 +305,32 @@ async def check_all(db_url: str, payment_url: str) -> bool:
 
 # ---------------------------------------------------------------- waiting
 
-async def wait_orders(db_url: str, count: int, timeout_s: float) -> bool:
-    """Until `count` orders exist or the time is up. Always succeeds: it is only a trigger."""
+TRIGGER_SQL = """
+    SELECT (SELECT count(*) FROM orders) AS orders,
+           (SELECT count(*) FROM reservations WHERE status = 'HELD') AS held
+"""
+
+
+async def wait_trigger(db_url: str, orders: int, held: int, timeout_s: float) -> bool:
+    """Until `orders` orders AND `held` HELD reservations exist, or the time is up.
+
+    It only times the kill, so it never fails the script; its SUMMARY line says whether
+    the condition was met.
+    """
     conn = await asyncpg.connect(db_url)
     started = time.monotonic()
     try:
         while True:
-            seen = await conn.fetchval("SELECT count(*) FROM orders")
+            seen = await conn.fetchrow(TRIGGER_SQL)
             waited = time.monotonic() - started
-            if seen >= count or waited >= timeout_s:
+            met = seen["orders"] >= orders and seen["held"] >= held
+            if met or waited >= timeout_s:
                 break
             await asyncio.sleep(0.05)
     finally:
         await conn.close()
-    print(f"{seen} orders after {waited:.1f} s")
+    print(f"SUMMARY trigger {'PASS' if met else 'FAIL'} kill triggered after {waited:.1f} s with"
+          f" {seen['orders']} orders and {seen['held']} HELD reservations (wanted {orders} and {held})")
     return True
 
 
@@ -297,11 +349,36 @@ TAKEOVER_SQL = f"""
     LEFT JOIN saga_log f ON f.order_id = t.order_id AND f.to_step IN {TERMINAL}
                         AND f.from_step IS DISTINCT FROM f.to_step
     WHERE t.detail->>'event' = 'takeover' AND t.detail->>'previous_owner' = $1
-      AND EXTRACT(EPOCH FROM t.at)::float8 - $3 >= $2
+      -- 1 s of slack for the error in estimating the database's clock
+      AND EXTRACT(EPOCH FROM t.at)::float8 - $3 >= $2 - 1
 """
 
 
-async def wait_quiet(db_url: str, limit_s: float, since: float, killed: str) -> bool:
+# HELD at the moment of the kill, worked out afterwards from the database's timestamps: the
+# reservation existed, had not expired, and checkout had not yet created its order.
+HELD_AT_SQL = """
+    SELECT count(*) FROM reservations r LEFT JOIN orders o ON o.reservation_id = r.id
+    WHERE EXTRACT(EPOCH FROM r.created_at)::float8 - $2 <= $1
+      AND EXTRACT(EPOCH FROM r.expires_at)::float8 - $2 > $1
+      AND (o.id IS NULL OR EXTRACT(EPOCH FROM o.created_at)::float8 - $2 > $1)
+"""
+
+
+async def holds_report(
+    conn: asyncpg.Connection, results_file: Path, since: float, db_ahead_s: float
+) -> tuple[bool, str]:
+    """(holds existed at the kill and every abandoned one has expired, the evidence)."""
+    abandoned = abandoned_reservations(results_file)
+    held = await conn.fetchval(HELD_AT_SQL, since, db_ahead_s)
+    expired = await conn.fetchval(
+        "SELECT count(*) FROM reservations WHERE id = ANY($1::uuid[]) AND status = 'EXPIRED'", abandoned
+    )
+    ok = held > 0 and len(abandoned) > 0 and expired == len(abandoned)
+    return ok, (f"HELD reservations at the kill: {held}; abandoned reservations created: {len(abandoned)},"
+                f" expired by the sweeper: {expired}")
+
+
+async def wait_quiet(db_url: str, limit_s: float, since: float, killed: str, results_file: Path | None) -> bool:
     """DoD 4: reserved = 0 and no saga still open, within limit_s of the kill."""
     conn = await asyncpg.connect(db_url)
     try:
@@ -317,11 +394,13 @@ async def wait_quiet(db_url: str, limit_s: float, since: float, killed: str) -> 
                 next_report = elapsed + 15
             await asyncio.sleep(0.5)
         db_ahead_s = await conn.fetchval("SELECT EXTRACT(EPOCH FROM clock_timestamp())::float8") - time.time()
-        # -1 s: slack for the error in estimating the database's clock.
-        taken = await conn.fetchrow(TAKEOVER_SQL, killed, since - 1, db_ahead_s)
+        taken = await conn.fetchrow(TAKEOVER_SQL, killed, since, db_ahead_s)
+        holds_ok, holds = True, ""
+        if results_file is not None:
+            holds_ok, holds = await holds_report(conn, results_file, since, db_ahead_s)
     finally:
         await conn.close()
-    ok = quiet and elapsed <= limit_s
+    ok = quiet and elapsed <= limit_s and holds_ok
     detail = (
         f"quiet {elapsed:.1f} s after the kill (limit {limit_s:.0f} s): reserved={state['reserved']},"
         f" open sagas={state['open_sagas']}; sagas taken over from {killed}: {taken['sagas']}"
@@ -330,6 +409,8 @@ async def wait_quiet(db_url: str, limit_s: float, since: float, killed: str) -> 
         detail += f", {taken['finished']} of them final"
     if taken["finished"]:
         detail += f", the last one {taken['last_finished_s']:.0f} s after the kill"
+    if holds:
+        detail += f"; {holds}"
     print(f"SUMMARY quiet {'PASS' if ok else 'FAIL'} {detail}")
     return ok
 
@@ -379,21 +460,23 @@ def main() -> None:
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--seed", type=int, default=42)
     mode = parser.add_mutually_exclusive_group()
+    parser.add_argument("--results", type=Path, help="the load's results.jsonl: check its abandoned holds")
     mode.add_argument("--wait-orders", type=int, metavar="N")
     mode.add_argument("--wait-quiet", type=float, metavar="SECONDS")
     mode.add_argument("--explain-sample", type=int, metavar="N")
+    parser.add_argument("--wait-held", type=int, default=0, metavar="H", help="for --wait-orders")
     parser.add_argument("--timeout", type=float, default=10, help="for --wait-orders")
     parser.add_argument("--since", type=float, help="for --wait-quiet: epoch time of the kill")
     parser.add_argument("--killed", default="app1", help="for --wait-quiet")
     args = parser.parse_args()
     if args.wait_orders is not None:
-        job = wait_orders(args.db_url, args.wait_orders, args.timeout)
+        job = wait_trigger(args.db_url, args.wait_orders, args.wait_held, args.timeout)
     elif args.wait_quiet is not None:
-        job = wait_quiet(args.db_url, args.wait_quiet, args.since or time.time(), args.killed)
+        job = wait_quiet(args.db_url, args.wait_quiet, args.since or time.time(), args.killed, args.results)
     elif args.explain_sample is not None:
         job = explain_sample(args.db_url, args.base_url, args.explain_sample, args.seed)
     else:
-        job = check_all(args.db_url, args.payment_url)
+        job = check_all(args.db_url, args.payment_url, args.results)
     sys.exit(0 if asyncio.run(job) else 1)
 
 
