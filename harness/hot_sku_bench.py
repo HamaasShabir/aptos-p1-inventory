@@ -5,13 +5,14 @@ replicas. Runs alternate 1, 8, 1, 8, 1, 8 shards so slow drift hits both sides a
 the hot-sku scenario is reseeded (and the PSP reset) before every run. Each run starts
 with 100 unmeasured warm-up requests.
 
-The HTTP requests are sent from a short-lived container on the compose network (the app
-image with harness/ mounted, `--burst` mode below), not from the host. Through Docker
-Desktop's port forwarding, ~2,000 fresh connections per run broke the forwarder after
-about five runs (and once took Docker Desktop down), and reused connections capped even
-GET /health at ~490/s. Inside the network neither happens. The sender opens fresh client
-pools, warms up, prints READY and waits; the host takes its "before" readings, then says
-go, so container start-up is outside the measured window.
+The benchmark runs in the harness container, on the compose network, not on the host:
+through Docker Desktop's port forwarding, ~2,000 fresh connections per run broke the
+forwarder after about five runs (and once took Docker Desktop down), and reused
+connections capped even GET /health at ~490/s. Inside the network neither happens. The
+HTTP requests come from a separate sender process in the same container (`--burst` mode
+below), so measuring never competes with sending for one event loop. The sender opens
+fresh client pools, warms up, prints READY and waits; this process takes its "before"
+readings, then says go, so the sender's start-up is outside the measured window.
 
 Direct runs (diagnostic, same alternation): the same 2,000 reserves made by calling
 app.domain.reservations.create in this process on a 40-connection pool (= 2 replicas x
@@ -27,6 +28,9 @@ of app1, app2 and postgres (cgroup cpu.stat, 100% = one core) and of this client
 After every run the invariant checker runs on the data. Writes harness/out/hot_sku.md.
 Exits 1 on an error answer (anything but 201/409), on 409s above 1% of a run's requests,
 or on any invariant failure. A small gain is reported, never a failure.
+
+Run it with `make hot-sku-bench` (needs a running stack): the host has to pass in the
+container ids (--container) and the replicas' pool size (--replica-pool-size).
 """
 import argparse
 import asyncio
@@ -44,9 +48,9 @@ import httpx
 from app.domain import inventory, reservations
 from harness import datagen, invariant_checker
 
-ROOT = Path(__file__).resolve().parent.parent
-OUT_FILE = ROOT / "harness" / "out" / "hot_sku.md"
-BURST_BASE_URL = "http://nginx:8080"  # as seen from the sender container
+OUT_FILE = Path(__file__).resolve().parent / "out" / "hot_sku.md"
+CGROUP_ROOT = Path("/sys/fs/cgroup")  # the whole Docker host's tree: compose `cgroup: host`
+REPLICAS = ("app1", "app2")
 
 SKU, NODE = "HOT", "WH1"
 REQUESTS = 2000
@@ -68,36 +72,40 @@ def body(cart_id: str) -> dict:
 
 # ---------------------------------------------------------------- measuring
 
-async def in_container(service: str, *command: str) -> str:
-    process = await asyncio.create_subprocess_exec(
-        "docker", "compose", "exec", "-T", service, *command,
-        cwd=ROOT, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
-    out, err = await process.communicate()
-    if process.returncode != 0:
-        raise RuntimeError(f"docker compose exec {service} failed: {err.decode().strip()}")
-    return out.decode()
+def cpu_stat_files(containers: list[str]) -> dict[str, Path]:
+    """From "service=container_id" arguments: each service's cgroup cpu.stat. The directory
+    name holds the id (docker/<id>, or docker-<id>.scope under systemd)."""
+    ids = dict(entry.split("=", 1) for entry in containers)
+    files = {}
+    for service in SERVICES:
+        found = list(CGROUP_ROOT.rglob(f"*{ids[service]}*/cpu.stat")) if ids.get(service) else []
+        if len(found) != 1:
+            raise SystemExit(f"no cpu.stat for {service} (id {ids.get(service)!r}): is the stack up?")
+        files[service] = found[0]
+    return files
 
 
-async def cpu_usec(service: str) -> int:
-    """CPU time the container has used since it started (cgroup v2)."""
-    for line in (await in_container(service, "cat", "/sys/fs/cgroup/cpu.stat")).splitlines():
+def cpu_usec(cpu_stat: Path) -> int:
+    """CPU time a container has used since it started (cgroup v2)."""
+    for line in cpu_stat.read_text().splitlines():
         name, value = line.split()
         if name == "usage_usec":
             return int(value)
-    raise RuntimeError(f"no usage_usec in {service}'s cpu.stat")
+    raise RuntimeError(f"no usage_usec in {cpu_stat}")
 
 
 async def replica_paths(service: str) -> dict:
-    script = ("import urllib.request; print(urllib.request.urlopen("
-              "'http://127.0.0.1:8000/admin/shard-stats', timeout=5).read().decode())")
-    return json.loads(await in_container(service, "python", "-c", script))
+    """Asked of the replica itself: through nginx we could not choose which one answers."""
+    async with httpx.AsyncClient(timeout=5) as client:
+        response = await client.get(f"http://{service}:8000/admin/shard-stats")
+        response.raise_for_status()
+        return response.json()
 
 
 async def all_paths(direct: bool) -> dict:
     if direct:
         return dict(inventory.SHARD_PATHS)
-    stats = [await replica_paths(service) for service in ("app1", "app2")]
+    stats = [await replica_paths(service) for service in REPLICAS]
     return {path: sum(s[path] for s in stats) for path in PATHS}
 
 
@@ -162,11 +170,11 @@ async def send_direct(pool: asyncpg.Pool, cart_id: str) -> tuple[int | str, floa
 
 # ---------------------------------------------------------------- one run
 
-async def burst(prefix: str, requests: int) -> None:
-    """Sender side (runs in the container): warm up, print READY, wait for a line on
+async def burst(base_url: str, prefix: str, requests: int) -> None:
+    """Sender side (its own process): warm up, print READY, wait for a line on
     stdin, send `requests` reserves at once, print one JSON line with the results."""
     clients = [
-        httpx.AsyncClient(base_url=BURST_BASE_URL, timeout=REQUEST_TIMEOUT_S,
+        httpx.AsyncClient(base_url=base_url, timeout=REQUEST_TIMEOUT_S,
                           limits=httpx.Limits(max_connections=CONNECTIONS_PER_CLIENT))
         for _ in range(requests // CONNECTIONS_PER_CLIENT)
     ]
@@ -189,26 +197,24 @@ async def burst(prefix: str, requests: int) -> None:
     print(json.dumps({"warmup": warmup, "results": results, "wall": wall, "client_cpu": client_cpu}), flush=True)
 
 
-async def start_sender(prefix: str, requests: int) -> asyncio.subprocess.Process:
-    """A one-off container from the app image on the compose network (no service alias,
-    so nginx never sees it as a replica), with this harness folder mounted read-only."""
+async def start_sender(base_url: str, prefix: str, requests: int) -> asyncio.subprocess.Process:
+    """This script again in --burst mode, talking to us over its stdin and stdout."""
     return await asyncio.create_subprocess_exec(
-        "docker", "compose", "run", "--rm", "--no-deps", "-T",
-        "-v", f"{ROOT / 'harness'}:/srv/harness:ro", "--entrypoint", "python", "app1",
-        "-m", "harness.hot_sku_bench", "--burst", "--prefix", prefix, "--requests", str(requests),
-        cwd=ROOT, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        sys.executable, __file__, "--burst", "--base-url", base_url,
+        "--prefix", prefix, "--requests", str(requests),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
     )
 
 
 async def next_line(sender: asyncio.subprocess.Process) -> str:
     line = await sender.stdout.readline()
     if not line:
-        raise RuntimeError(f"the sender container ended early (exit {await sender.wait()})")
+        raise RuntimeError(f"the sender process ended early (exit {await sender.wait()})")
     return line.decode().strip()
 
 
 async def one_run(args, number: int, shards: int, pool: asyncpg.Pool | None) -> dict:
-    """HTTP run (sender container) when pool is None, direct run on `pool` otherwise."""
+    """HTTP run (sender process) when pool is None, direct run on `pool` otherwise."""
     direct = pool is not None
     mode = "direct" if direct else "http"
     await datagen.seed_all(args.db_url, args.payment_url, "hot-sku", args.seed, shards)
@@ -217,12 +223,12 @@ async def one_run(args, number: int, shards: int, pool: asyncpg.Pool | None) -> 
     if direct:
         warmup = await asyncio.gather(*(send_direct(pool, f"warmup-{prefix}{i}") for i in range(WARMUP)))
     else:
-        sender = await start_sender(prefix, args.requests)
+        sender = await start_sender(args.base_url, prefix, args.requests)
         while await next_line(sender) != "READY":
             pass
 
     paths_before = await all_paths(direct)
-    cpu_before = {s: await cpu_usec(s) for s in SERVICES}
+    cpu_before = {s: cpu_usec(args.cpu_stats[s]) for s in SERVICES}
     stop = asyncio.Event()
     sampler = asyncio.create_task(sample_lock_waits(args.db_url, stop))
 
@@ -242,7 +248,7 @@ async def one_run(args, number: int, shards: int, pool: asyncpg.Pool | None) -> 
 
     stop.set()
     lock_waits = await sampler
-    cpu = {s: (await cpu_usec(s) - cpu_before[s]) / 1e6 / wall * 100 for s in SERVICES}
+    cpu = {s: (cpu_usec(args.cpu_stats[s]) - cpu_before[s]) / 1e6 / wall * 100 for s in SERVICES}
     paths_after = await all_paths(direct)
 
     outcomes = [outcome for outcome, _ in results]
@@ -352,7 +358,8 @@ def interpretation(runs: list[dict], durability: dict, pool_size: str) -> list[s
     out.append(
         f"- Without HTTP (same reserve code, {DIRECT_POOL_SIZE} connections, one process):"
         f" {median_of(runs, 'direct', 1, 'rate'):.0f}/s → {median_of(runs, 'direct', 8, 'rate'):.0f}/s,"
-        f" {direct_gain:+.0%}. That process used {direct_cpu:.0f}% of a core at 8 shards."
+        f" {direct_gain:+.0%}. That process used {direct_cpu:.0f}% of a core at 8 shards"
+        + (", so this gain is a lower bound too." if direct_cpu >= 90 else ".")
     )
     out.append(
         f"- CPU (100% = one core): the busier replica averaged {app_cpu[1]:.0f}% at 1 shard and"
@@ -371,12 +378,14 @@ def interpretation(runs: list[dict], durability: dict, pool_size: str) -> list[s
         )
     if app_cpu[8] >= 85:
         limits.append(f"the busier replica is at {app_cpu[8]:.0f}% of its single core")
-    if limits and direct_gain >= http_gain + 0.20:
-        out.append(
+    if limits:
+        line = (
             "- What caps the HTTP gain: " + "; ".join(limits) + f". The row lock is no longer the queue"
-            f" ({waits[8]:.1f} sessions waiting at 8 shards). The no-HTTP run ({direct_gain:+.0%}) shows"
-            " what the database side allows."
+            f" ({waits[8]:.1f} sessions waiting at 8 shards)."
         )
+        if direct_gain >= http_gain + 0.20:
+            line += f" The no-HTTP run ({direct_gain:+.0%}) shows what the database side allows."
+        out.append(line)
     if http_gain < 0.20:
         causes = []
         if app_cpu[8] >= 85:
@@ -407,9 +416,6 @@ async def main_async(args) -> int:
         durability = {name: await conn.fetchval(f"SHOW {name}") for name in ("fsync", "synchronous_commit")}
     finally:
         await conn.close()
-    pool_size = (await in_container(
-        "app1", "python", "-c", "from app import config; print(config.DB_POOL_SIZE)"
-    )).strip()
 
     runs = []
     for number, shards in enumerate(SHARD_ORDER, start=1):
@@ -451,7 +457,7 @@ async def main_async(args) -> int:
         "",
         "## Interpretation",
         "",
-        *interpretation(runs, durability, pool_size),
+        *interpretation(runs, durability, args.replica_pool_size),
         "",
         f"409 answers: {n409} in all (limit {MAX_409_SHARE:.0%} of a run)."
         f" Error answers: {errors}{' ' + str(error_kinds) if errors else ''}."
@@ -480,13 +486,20 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=datagen.DEFAULT_SEED)
     parser.add_argument("--db-url", default=datagen.DEFAULT_DB_URL)
     parser.add_argument("--payment-url", default=datagen.DEFAULT_PAYMENT_URL)
+    parser.add_argument("--base-url", default=datagen.DEFAULT_BASE_URL)
     parser.add_argument("--requests", type=int, default=REQUESTS)
-    parser.add_argument("--burst", action="store_true", help="sender side, run inside the sender container")
+    parser.add_argument("--container", action="append", default=[], metavar="SERVICE=ID",
+                        help=f"the container id of each of: {', '.join(SERVICES)}")
+    parser.add_argument("--replica-pool-size", help="DB_POOL_SIZE of the running replicas, for the report")
+    parser.add_argument("--burst", action="store_true", help="sender side, started by this script itself")
     parser.add_argument("--prefix", help="for --burst: cart id prefix")
     args = parser.parse_args()
     if args.burst:
-        asyncio.run(burst(args.prefix, args.requests))
+        asyncio.run(burst(args.base_url, args.prefix, args.requests))
         return
+    if not args.replica_pool_size:
+        parser.error("--replica-pool-size is required (run this through make hot-sku-bench)")
+    args.cpu_stats = cpu_stat_files(args.container)
     sys.exit(asyncio.run(main_async(args)))
 
 

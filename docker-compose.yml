@@ -103,5 +103,26 @@ services:
       timeout: 5s
       retries: 30
 
+  # Every Python step of the harness runs in a one-off container of this service:
+  #   docker compose --profile harness run --rm harness python harness/<script> ...
+  # The profile keeps it out of a plain `docker compose up`. No depends_on on purpose:
+  # `run` must never start or recreate the stack it is about to measure.
+  harness:
+    profiles: ["harness"]
+    build: ./harness
+    image: aptos-p1-harness
+    init: true
+    # A read-only view of all containers' CPU counters, for the hot-SKU benchmark.
+    cgroup: host
+    working_dir: /repo
+    volumes:
+      - ./:/repo:ro
+      - ./harness/out:/repo/harness/out
+    environment:
+      PYTHONPATH: /repo
+      DB_URL: postgresql://aptos:aptos@postgres:5432/aptos
+      BASE_URL: http://nginx:8080
+      PAYMENT_URL: http://mock_payment:9000
+
 volumes:
   pgdata:

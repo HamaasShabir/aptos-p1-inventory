@@ -12,17 +12,24 @@
 # Then the hot-SKU benchmark (1 vs 8 shards, ~1 min; reseeds before every run) and the
 # invariant checker once more, on the 8-shard data the benchmark leaves.
 #
-# Overrides: N, CONCURRENCY, SEED, DOWN_S, KILL_AFTER_ORDERS, KILL_AFTER_HELD, KILL_AT_S, PYTHON.
+# This script runs on the host and needs only Docker (compose v2), make and bash. It drives
+# compose; every Python step runs in a one-off `harness` container on the compose network,
+# so no request goes through Docker's host port forwarding.
+#
+# Overrides: N, CONCURRENCY, SEED, DOWN_S, KILL_AFTER_ORDERS, KILL_AFTER_HELD, KILL_AT_S.
 # WARNING: it starts with `docker compose down -v`, which deletes the database.
 set -u -o pipefail
 
 # The folder name contains spaces and "&": every path stays quoted.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
-PYTHON="${PYTHON:-$ROOT/.venv/bin/python}"
+# "${HARNESS_PY[@]}" harness/<script> ...: -T because there is no terminal; --progress quiet keeps
+# compose's own "Container ... Created" lines out of the logs and the report.
+HARNESS_PY=(docker compose --progress quiet --profile harness run --rm -T harness python)
 OUT="$ROOT/harness/out"
 LOGS="$OUT/logs"
 SUMMARY="$OUT/run_summary.md"
+RESULTS="harness/out/results.jsonl"  # relative: the same file on the host and in the container
 
 SEED="${SEED:-42}"
 CONCURRENCY="${CONCURRENCY:-300}"
@@ -61,23 +68,20 @@ interrupted() {
 trap interrupted INT TERM
 
 step "reset the stack ($MODE mode, RESERVATION_TTL_S=$TTL)"
-[ -x "$PYTHON" ] || die "no Python at $PYTHON (run make harness, which creates .venv)"
 run reset docker compose down -v || die "docker compose down failed"
 run up docker compose up -d --build --wait || die "the stack did not start"
+run build docker compose --profile harness build harness || die "the harness image did not build"
 
 step "seed the flash scenario, reset the mock PSP (random outcomes, seed $SEED)"
-run seed "$PYTHON" harness/datagen.py --scenario flash --seed "$SEED" || die "seeding failed"
-run psp_reset curl -fsS -X POST http://127.0.0.1:9000/reset \
-    -H 'Content-Type: application/json' -d '{"force_outcome": null}' || die "PSP reset failed"
-echo
+run seed "${HARNESS_PY[@]}" harness/datagen.py --scenario flash --seed "$SEED" || die "seeding failed"
 
 step "load: $N shoppers, concurrency $CONCURRENCY (in the background)"
-"$PYTHON" -m harness.load_checkout --n "$N" --concurrency "$CONCURRENCY" --seed "$SEED" \
+"${HARNESS_PY[@]}" harness/load_checkout.py --n "$N" --concurrency "$CONCURRENCY" --seed "$SEED" \
     >"$LOGS/load.log" 2>&1 &
 LOAD_PID=$!
 
 step "kill $KILL_SERVICE at $KILL_AFTER_ORDERS orders and $KILL_AFTER_HELD HELD reservations, down $DOWN_S s"
-run trigger "$PYTHON" harness/invariant_checker.py --wait-orders "$KILL_AFTER_ORDERS" \
+run trigger "${HARNESS_PY[@]}" harness/invariant_checker.py --wait-orders "$KILL_AFTER_ORDERS" \
     --wait-held "$KILL_AFTER_HELD" --timeout "$KILL_AT_S"
 run chaos bash "$ROOT/harness/chaos_kill.sh" "$KILL_SERVICE" "$DOWN_S"
 CHAOS_RC=$?
@@ -91,35 +95,36 @@ wait "$LOAD_PID"
 LOAD_PID=""
 cat "$LOGS/load.log"
 [ -n "$KILL_EPOCH" ] && [ -n "$DEAD_EPOCH" ] || die "the replica was not killed, see $LOGS/chaos.log"
-run midrun "$PYTHON" -m harness.load_checkout --kill-report "$DEAD_EPOCH"
+run midrun "${HARNESS_PY[@]}" harness/load_checkout.py --kill-report "$DEAD_EPOCH"
 
 step "wait until nothing is reserved and no saga is open (limit $QUIET_LIMIT_S s from the kill)"
-run quiet "$PYTHON" harness/invariant_checker.py --wait-quiet "$QUIET_LIMIT_S" --since "$KILL_EPOCH" \
-    --killed "$KILL_SERVICE" --results "$OUT/results.jsonl" --ttl "$TTL"
+run quiet "${HARNESS_PY[@]}" harness/invariant_checker.py --wait-quiet "$QUIET_LIMIT_S" --since "$KILL_EPOCH" \
+    --killed "$KILL_SERVICE" --results "$RESULTS" --ttl "$TTL"
 
 step "invariants, safety stock and charge reconciliation"
-run invariants "$PYTHON" harness/invariant_checker.py --results "$OUT/results.jsonl"
+run invariants "${HARNESS_PY[@]}" harness/invariant_checker.py --results "$RESULTS"
 
 step "idempotency replay"
-run idem "$PYTHON" -m harness.idem_replay --seed "$SEED"
+run idem "${HARNESS_PY[@]}" harness/idem_replay.py --seed "$SEED"
 
 step "allocation explanation API"
-run explain "$PYTHON" harness/invariant_checker.py --explain-sample 100 --seed "$SEED"
+run explain "${HARNESS_PY[@]}" harness/invariant_checker.py --explain-sample 100 --seed "$SEED"
 
 # Not a PASS/FAIL row: anything the replicas themselves logged as an error.
 docker compose logs --no-log-prefix app1 app2 2>/dev/null | grep '"level": "ERROR"' >"$LOGS/app_errors_raw.log"
 sed -n 's/.*"event": "\([^"]*\)".*/\1/p' "$LOGS/app_errors_raw.log" | sort | uniq -c >"$LOGS/app_errors.log"
 
 step "allocation benchmark against the greedy baseline (on freshly seeded flash stock)"
-run reseed "$PYTHON" harness/datagen.py --scenario flash --seed "$SEED" || die "re-seeding failed"
-run alloc "$PYTHON" -m harness.alloc_bench --seed "$SEED"
+run reseed "${HARNESS_PY[@]}" harness/datagen.py --scenario flash --seed "$SEED" || die "re-seeding failed"
+run alloc "${HARNESS_PY[@]}" harness/alloc_bench.py --seed "$SEED"
 
 step "hot-SKU benchmark: 1 vs 8 shards (reseeds the hot-sku scenario before every run)"
-run hot_sku "$PYTHON" -m harness.hot_sku_bench --seed "$SEED"
+# Through make: that target is the one place that hands the benchmark its container ids.
+run hot_sku make -s --no-print-directory hot-sku-bench SEED="$SEED"
 HOT_RC=$?
 
 step "invariants again, on the sharded hot-SKU data the benchmark left"
-run hot_invariants "$PYTHON" harness/invariant_checker.py
+run hot_invariants "${HARNESS_PY[@]}" harness/invariant_checker.py
 HOT_CHECK_RC=$?
 
 # ---------------------------------------------------------------- the verdict

@@ -31,9 +31,8 @@ from pathlib import Path
 import asyncpg
 import httpx
 
-DEFAULT_DB_URL = "postgresql://aptos:aptos@127.0.0.1:5433/aptos"
-DEFAULT_PAYMENT_URL = "http://127.0.0.1:9000"
-DEFAULT_BASE_URL = "http://127.0.0.1:8080"
+from harness.datagen import DEFAULT_BASE_URL, DEFAULT_DB_URL, DEFAULT_PAYMENT_URL
+
 TERMINAL = "('CONFIRMED', 'PAYMENT_DECLINED', 'FAILED_REFUNDED', 'MANUAL_REVIEW')"
 SAMPLE_ROWS = 5
 

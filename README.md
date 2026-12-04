@@ -1,26 +1,39 @@
 # Omnichannel inventory reservation & allocation
 
+## What you need
+
+| To do this | You need on your machine |
+|---|---|
+| Run the service, seed it, run the proof run and the benchmarks | Docker with compose v2, make, bash |
+| Run the tests (`make test`, `make stress`) | the same, plus Python 3.12 (installed into `.venv` by `make venv`) |
+
+Ports 8080, 9000 and 5433 on 127.0.0.1 must be free. The times below were measured on a Mac with Docker Desktop (12 CPUs) with the base images already downloaded. The very first run also downloads them and installs packages, which depends on your network.
+
+## Quickstart
+
+Needs only Docker (+ make + bash). No Python on your machine. Run from the repo root, in this order:
+
 ```sh
-docker compose up
-make seed
+docker compose up -d --build --wait   # postgres, migrations, app1, app2, nginx :8080, mock PSP :9000; about 15 s
+make seed                             # flash scenario: 50 SKUs, 1,200 units; a few seconds
+make check                            # stock, order and payment invariants (run when quiet); a few seconds
+docker compose down                   # stop; add -v to delete the database; a few seconds
 ```
 
-## Tests
-
-```sh
-make test     # starts the stack with TEST_MODE=1, then runs both test passes
-make stress   # race, contention and sweeper tests, 10 runs each, prints the pass count
-make check    # stock, order and payment invariants (run when the system is quiet)
-```
+A plain `docker compose up` (in the foreground) starts the same services. `make seed`, `make check` and the harness run their Python in a one-off `harness` container on the compose network, which `docker compose up` does not start.
 
 ## Proof run
 
+Needs only Docker (+ make + bash). In this order:
+
 ```sh
+make harness-fast   # TTL 20 s, 1,000 shoppers, one replica killed for 8 s; about 1.5 min
 make harness        # real TTL (300 s), 5,000 shoppers, one replica killed for 20 s; about 6 min
-make harness-fast   # TTL 20 s, 1,000 shoppers, replica down for 8 s; about 1 min
 ```
 
-Both start with `docker compose down -v`, so they **delete the database**. `harness/run_all.sh` then seeds the flash scenario (50 SKUs, 1,200 units) and sends shoppers through nginx at concurrency 300:
+`make harness` alone is the full proof; the fast run is a quicker first look. Both overwrite the report, so run the full one last.
+
+Both start with `docker compose down -v`, so they **delete the database**. `harness/run_all.sh` runs on your machine and drives docker compose; every Python step runs in the `harness` container, so no load goes through Docker's host port forwarding. It seeds the flash scenario (50 SKUs, 1,200 units) and sends shoppers through nginx at concurrency 300:
 
 | Flow | Share | Requests |
 |---|---|---|
@@ -38,18 +51,42 @@ It prints one PASS/FAIL row per item and exits non-zero on any FAIL. The report 
 
 After those checks it runs the hot-SKU benchmark (below) and the invariant checker once more on the sharded data it leaves.
 
-The pieces also run on their own from the repo root: `python -m harness.load_checkout`, `python -m harness.idem_replay`, `bash harness/chaos_kill.sh app1 20`.
+The pieces also run on their own from the repo root, against a running and seeded stack:
+
+```sh
+docker compose --profile harness run --rm harness python harness/load_checkout.py    # under 1 min
+docker compose --profile harness run --rm harness python harness/idem_replay.py      # after that load; a few seconds
+bash harness/chaos_kill.sh app1 20                                                   # kill -9 app1, start it 20 s later
+make alloc-bench                                                                     # after make seed; a few seconds
+```
+
+The repo is mounted read-only into the container, except `harness/out`, which it writes (on Linux those files are owned by root). After changing `harness/requirements.txt`, rebuild with `make harness-image`.
 
 ## Hot-SKU sharding
 
+Needs only Docker (+ make + bash) and a running stack (`make up`).
+
 ```sh
-make seed SCENARIO=hot-sku SHARDS=8   # one SKU, one node, 5,000 units in 8 bucket rows
-make hot-sku-bench                    # 1 vs 8 shards, 3 runs each, about 1 min; needs a running stack
+make seed SCENARIO=hot-sku SHARDS=8   # one SKU, one node, 5,000 units in 8 bucket rows; a few seconds
+make hot-sku-bench                    # 1 vs 8 shards, 3 runs each; about 1 min
 ```
 
 The benchmark reseeds before every run and writes `harness/out/hot_sku.md` (committed). It exits non-zero on an error answer, on 409s above 1% of a run, or on a broken invariant; a small gain is reported, not failed.
 
 `POST /admin/skus/{sku}/shards {"node_id": ..., "count": 1-64}` (Idempotency-Key required) spreads that pair's available stock evenly over `count` shards in one transaction and answers with every shard's available/reserved/sold before and after. Reserved and sold never move. `GET /admin/shard-stats` shows, for the replica that answers, how its multi-shard reserves ended (probe hit, targeted wait, full fallback, short).
+
+## Tests
+
+Unlike everything above, the tests run on your machine and need Python 3.12. In this order:
+
+```sh
+make venv     # creates .venv from requirements-dev.txt (another interpreter: make venv PYTHON=/path/to/python3.12); under 1 min
+make test     # starts the stack with TEST_MODE=1, then runs both test passes; about 6 min
+make stress   # race, contention and sweeper tests, 10 runs each, prints the pass count; about 7 min (10 x one measured pass)
+make up       # afterwards: back to a stack without the test switches; about 10 s
+```
+
+`make test` and `make stress` stop with a message if `.venv` is missing.
 
 ## Test-only switches
 

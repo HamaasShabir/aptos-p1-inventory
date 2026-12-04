@@ -15,8 +15,12 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 stamp() {
-    # perl, because the date on macOS cannot print fractions of a second.
-    echo "chaos: $(date -u '+%Y-%m-%dT%H:%M:%SZ') epoch=$(perl -MTime::HiRes=time -e 'printf "%.3f", time') $*"
+    # The epoch is read from the database's clock, not the host's: the harness compares it
+    # with times taken inside Docker, and Docker Desktop's VM clock can drift from the host's.
+    local epoch
+    epoch="$(docker compose exec -T postgres psql -U aptos -d aptos -tAc \
+        "SELECT round(extract(epoch FROM clock_timestamp()), 3)" </dev/null)"
+    echo "chaos: $(date -u '+%Y-%m-%dT%H:%M:%SZ') epoch=$epoch $*"
 }
 
 container="$(docker compose ps -q "$SERVICE")"

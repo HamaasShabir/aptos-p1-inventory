@@ -15,8 +15,9 @@ replica being killed. A 202 is then followed with GET /orders/{id} until the ord
 Writes harness/out/results.jsonl (one line per key, with its flow) and
 harness/out/load_stats.json. Exits 1 if any request never got a proper final answer.
 
-Run from the repo root (`make seed SCENARIO=flash` first):
-    python -m harness.load_checkout [--n 5000] [--concurrency 300] [--seed 42]
+Run in the harness container, from the repo root (`make seed SCENARIO=flash` first):
+    docker compose --profile harness run --rm harness python harness/load_checkout.py
+        [--n 5000] [--concurrency 300] [--seed 42]
         [--two-step-pct 20] [--abandoned-pct 10] [--opening-others 2.0]
 `--kill-report EPOCH` sends nothing: it reads the last run's results and says how many
 requests were in flight at that moment, so a harness can prove a kill hit mid-run.
@@ -39,7 +40,6 @@ from harness import datagen
 OUT_DIR = Path(__file__).resolve().parent / "out"
 RESULTS_FILE = OUT_DIR / "results.jsonl"
 STATS_FILE = OUT_DIR / "load_stats.json"
-DEFAULT_BASE_URL = "http://127.0.0.1:8080"
 
 REQUEST_TIMEOUT_S = 15
 MAX_RETRIES = 8
@@ -321,7 +321,7 @@ def main() -> None:
                         help="express/two_step shoppers per abandoned one in the opening wave (0: abandoned only)")
     parser.add_argument("--concurrency", type=int, default=300)
     parser.add_argument("--seed", type=int, default=datagen.DEFAULT_SEED)
-    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    parser.add_argument("--base-url", default=datagen.DEFAULT_BASE_URL)
     parser.add_argument("--kill-report", type=float, metavar="EPOCH")
     args = parser.parse_args()
     if args.kill_report is not None:

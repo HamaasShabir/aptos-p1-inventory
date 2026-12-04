@@ -12,7 +12,8 @@ key. Passes only if
   - the database holds exactly the orders the load's clients were told about, so no
     retry during the run ever made a second order.
 
-Run from the repo root, after the load, when the system is quiet: python -m harness.idem_replay
+Run after the load, when the system is quiet, from the repo root:
+    docker compose --profile harness run --rm harness python harness/idem_replay.py
 """
 import argparse
 import asyncio
@@ -138,7 +139,7 @@ def main() -> None:
     parser.add_argument("--reservation-count", type=int, default=200)
     parser.add_argument("--seed", type=int, default=datagen.DEFAULT_SEED)
     parser.add_argument("--concurrency", type=int, default=50)
-    parser.add_argument("--base-url", default=load_checkout.DEFAULT_BASE_URL)
+    parser.add_argument("--base-url", default=datagen.DEFAULT_BASE_URL)
     parser.add_argument("--db-url", default=datagen.DEFAULT_DB_URL)
     args = parser.parse_args()
     sys.exit(0 if asyncio.run(run(args)) else 1)
