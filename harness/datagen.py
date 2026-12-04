@@ -93,8 +93,14 @@ def hot_sku(rng: random.Random):
 SCENARIOS = {"flash": flash, "worked-examples": worked_examples, "hot-sku": hot_sku}
 
 
-async def load_stock(db_url: str, nodes: list, skus: list, stock: list) -> None:
-    """Wipe all data and insert this stock, in a single transaction."""
+def split_evenly(units: int, shards: int) -> list[int]:
+    """The same split as a rebalance: the first (units % shards) shards get one more."""
+    return [units // shards + (1 if shard < units % shards else 0) for shard in range(shards)]
+
+
+async def load_stock(db_url: str, nodes: list, skus: list, stock: list, shards: int = 1) -> None:
+    """Wipe all data and insert this stock, in a single transaction.
+    Every (sku, node) gets `shards` bucket rows sharing its sellable stock."""
     conn = await asyncpg.connect(db_url)
     try:
         async with conn.transaction():
@@ -105,25 +111,29 @@ async def load_stock(db_url: str, nodes: list, skus: list, stock: list) -> None:
             await conn.executemany("INSERT INTO skus (id, price_minor) VALUES ($1, $2)", skus)
             await conn.executemany(
                 "INSERT INTO stock_meta (sku, node_id, safety_stock, initial_sellable, shard_count)"
-                " VALUES ($1, $2, $3, $4, 1)",
-                stock,
+                " VALUES ($1, $2, $3, $4, $5)",
+                [(*row, shards) for row in stock],
             )
             await conn.executemany(
                 "INSERT INTO stock_buckets (sku, node_id, shard, available, reserved, sold)"
-                " VALUES ($1, $2, 0, $3, 0, 0)",
-                [(sku, node, sellable) for sku, node, _safety, sellable in stock],
+                " VALUES ($1, $2, $3, $4, 0, 0)",
+                [
+                    (sku, node, shard, units)
+                    for sku, node, _safety, sellable in stock
+                    for shard, units in enumerate(split_evenly(sellable, shards))
+                ],
             )
     finally:
         await conn.close()
 
 
-async def seed_db(db_url: str, scenario: str, seed: int = DEFAULT_SEED) -> None:
+async def seed_db(db_url: str, scenario: str, seed: int = DEFAULT_SEED, shards: int = 1) -> None:
     """Wipe all data and load one scenario."""
     nodes, skus, stock = SCENARIOS[scenario](random.Random(seed))
-    await load_stock(db_url, nodes, skus, stock)
+    await load_stock(db_url, nodes, skus, stock, shards)
     total = sum(sellable for *_, sellable in stock)
     print(
-        f"seeded {scenario} (seed={seed}): {len(nodes)} nodes, {len(skus)} skus, "
+        f"seeded {scenario} (seed={seed}, shards={shards}): {len(nodes)} nodes, {len(skus)} skus, "
         f"{len(stock)} stock rows, {total} sellable units"
     )
     if scenario == "worked-examples":
@@ -137,9 +147,9 @@ async def reset_payment_mock(payment_url: str, force_outcome: str | None = None)
         response.raise_for_status()
 
 
-async def seed_all(db_url: str, payment_url: str, scenario: str, seed: int) -> None:
+async def seed_all(db_url: str, payment_url: str, scenario: str, seed: int, shards: int = 1) -> None:
     await reset_payment_mock(payment_url)
-    await seed_db(db_url, scenario, seed)
+    await seed_db(db_url, scenario, seed, shards)
 
 
 def main() -> None:
@@ -148,8 +158,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--db-url", default=DEFAULT_DB_URL)
     parser.add_argument("--payment-url", default=DEFAULT_PAYMENT_URL)
+    parser.add_argument("--shards", type=int, default=1,
+                        help="bucket rows per (sku, node), stock split evenly (hot-sku benchmark: 8)")
     args = parser.parse_args()
-    asyncio.run(seed_all(args.db_url, args.payment_url, args.scenario, args.seed))
+    if not 1 <= args.shards <= 64:
+        parser.error("--shards must be between 1 and 64")
+    asyncio.run(seed_all(args.db_url, args.payment_url, args.scenario, args.seed, args.shards))
 
 
 if __name__ == "__main__":

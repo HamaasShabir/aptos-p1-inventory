@@ -2,6 +2,7 @@ VENV := .venv
 PYTHON ?= python3.12
 SCENARIO ?= flash
 SEED ?= 42
+SHARDS ?= 1
 DB_URL ?= postgresql://aptos:aptos@127.0.0.1:5433/aptos
 TEST_TTL_S := 3
 STRESS_RUNS ?= 10
@@ -13,7 +14,7 @@ SHORT_TTL_ENV := $(TEST_ENV) RESERVATION_TTL_S=$(TEST_TTL_S)
 
 # All paths are relative and quoted: the folder name contains spaces and "&".
 
-.PHONY: up down reset seed check alloc-bench harness harness-fast test test-main test-expiry stress logs psql
+.PHONY: up down reset seed check alloc-bench hot-sku-bench harness harness-fast test test-main test-expiry stress logs psql
 
 up:
 	$(COMPOSE_UP)
@@ -26,7 +27,7 @@ reset:
 	$(MAKE) up
 
 seed: $(VENV)/.installed
-	"$(VENV)/bin/python" "harness/datagen.py" --scenario "$(SCENARIO)" --seed "$(SEED)" --db-url "$(DB_URL)"
+	"$(VENV)/bin/python" "harness/datagen.py" --scenario "$(SCENARIO)" --seed "$(SEED)" --shards "$(SHARDS)" --db-url "$(DB_URL)"
 
 check: $(VENV)/.installed
 	"$(VENV)/bin/python" "harness/invariant_checker.py" --db-url "$(DB_URL)"
@@ -34,6 +35,11 @@ check: $(VENV)/.installed
 # Reads the flash stock from the DB (make seed SCENARIO=flash first); writes harness/out/alloc_bench.md.
 alloc-bench: $(VENV)/.installed
 	"$(VENV)/bin/python" -m harness.alloc_bench --seed "$(SEED)" --db-url "$(DB_URL)"
+
+# Hot SKU, 1 vs 8 shards, 3 runs each; reseeds the hot-sku scenario before every run and
+# leaves 8-shard data behind. Writes harness/out/hot_sku.md. Needs a running stack (make up).
+hot-sku-bench: $(VENV)/.installed
+	"$(VENV)/bin/python" -m harness.hot_sku_bench --db-url "$(DB_URL)"
 
 # The end-to-end proof run (harness/run_all.sh). Both targets DELETE the database first.
 harness: $(VENV)/.installed

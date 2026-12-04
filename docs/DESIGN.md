@@ -52,7 +52,9 @@ Under READ COMMITTED, a second writer waits on the row lock:
 
 Either way, only one writer gets the last unit. An update that touches 0 rows rolls back the whole transaction.
 
-Every writer follows one lock order: reservation rows first (ordered by id when waiting on several), then bucket rows sorted by `(sku, node_id, shard)`. With one global order there is no cycle, so no deadlock. That covers reserve, release, sell, refund, the sweeper (which sums per bucket first) and rebalance. Bucket order is sorted in the application only, because the database collation could order IDs differently. Decrements run as late as possible to keep hot-row locks short.
+Every writer follows one lock order: reservation rows first (ordered by id when waiting on several), then bucket rows sorted by `(sku, node_id, shard)`. The rule that matters: a transaction only ever **waits** for a bucket that is greater than every bucket it holds, so no wait cycle can form. That covers reserve, release, sell, refund, the sweeper (which sums per bucket first) and rebalance (which first locks the pair's `stock_meta` row, which nothing else locks). Pairs are sorted in the application, because the database collation could order IDs differently; shards inside a pair are integers, so SQL `ORDER BY shard` agrees. Decrements run as late as possible to keep hot-row locks short.
+
+One Postgres detail shapes the sharded path (section 11): an UPDATE or `FOR UPDATE` whose re-check fails still keeps the row locked until the transaction ends. Only `ROLLBACK TO SAVEPOINT` releases it. A test pins this.
 
 I rejected two alternatives:
 
@@ -142,7 +144,21 @@ The budget is 50,000 expansions or 25 ms from the start of the call. When it run
 
 ## 11. Hot-SKU sharding and explanation API
 
-`shard_count > 1` splits a SKU's stock across several rows. Reserve tries single shards starting from a random one, then falls back to taking across shards in sorted order. Release and sell use the shard recorded at reserve time. Rebalance moves only `available`. The benchmark reports throughput and p95 for 1 shard vs 8.
+`shard_count > 1` splits a pair's sellable stock evenly over several bucket rows. The allocator sees the sum. A pair with one bucket row keeps the plain conditional UPDATE. A pair with several reserves in up to three steps, under one savepoint:
+
+| Step | SQL | Waits? |
+|---|---|---|
+| 1. Probe | UPDATE the shard picked by `... available >= q ORDER BY random() LIMIT 1 FOR UPDATE SKIP LOCKED` | Never |
+| 2. Targeted wait | UPDATE one random shard that the snapshot shows with `available >= q` | On that one row |
+| 3. Full fallback | `SELECT ... WHERE available > 0 ORDER BY shard FOR UPDATE`, take from the lowest shards, one line per shard | In shard order |
+
+A miss in step 1 or 2 does `ROLLBACK TO SAVEPOINT`, which drops any lock the miss left behind, so steps 2 and 3 start holding no shard of the pair. That keeps the wait rule from section 5. Rolling back keeps the savepoint, so all three steps reuse one. Still short after step 3 → the normal lost-race retry. Release and sell use the shard recorded in `reservation_lines`.
+
+A false OUT_OF_STOCK remains possible only as before: the 5 retries all lose to churn (a stale snapshot, or a concurrent rebalance adding rows the fallback's snapshot cannot see). Fragmentation alone no longer causes one.
+
+`POST /admin/skus/{sku}/shards {node_id, count}` rebalances in one transaction. It locks `stock_meta`, then every bucket of the pair in shard order, and spreads the total `available` evenly over shards `0..count-1`. Reserved and sold never move. Shards `>= count` get `available = 0`; they are deleted only if they then hold nothing. The answer lists each shard before and after.
+
+Benchmark (`harness/out/hot_sku.md`): 2,000 concurrent reserves of one SKU, 1 vs 8 shards, 3 runs each. Through nginx, throughput rose 39% (610 → 845/s) and p95 fell from 2.95 s to 2.08 s; sessions waiting on a row lock fell from 18 to 4. At 8 shards, 38% of reserves were probe hits, 62% targeted waits and none needed the full fallback. Called without HTTP, the same code gained 187%. Through HTTP the row is no longer the queue: the single-process load client is at a full core, so +39% is a lower bound. The HTTP load is sent from a container on the compose network, because Docker Desktop's port forwarding broke under ~2,000 new connections per run.
 
 `GET /{reservations|orders}/{id}/allocation` returns the explanation stored in `allocation_decisions` by the reserve transaction: the chosen nodes with their lines, the greedy plan, and the search stats (`k_optimal`, `expansions`, `elapsed_ms`, `bound_hit`, `reasons_exact`, `split_lines`). `reasons_exact` is false when the search hit its budget, so the rejection reasons are then not proven. The snapshot query returns every node that stocks a cart SKU, including ones with 0 sellable, together with its safety stock. Every node that does not ship gets one reason, checked in this order:
 

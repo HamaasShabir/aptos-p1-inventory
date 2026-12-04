@@ -29,9 +29,9 @@ def reseed():
 
 @pytest.fixture
 def load():
-    """await load(nodes, skus, stock): wipes all data and inserts a custom fixture."""
-    async def _load(nodes: list, skus: list, stock: list):
-        await datagen.load_stock(DB_URL, nodes, skus, stock)
+    """await load(nodes, skus, stock, shards=1): wipes all data and inserts a custom fixture."""
+    async def _load(nodes: list, skus: list, stock: list, shards: int = 1):
+        await datagen.load_stock(DB_URL, nodes, skus, stock, shards)
 
     return _load
 

@@ -36,7 +36,20 @@ It kills app1 with SIGKILL while the load runs, as soon as 150 orders and 50 HEL
 
 It prints one PASS/FAIL row per item and exits non-zero on any FAIL. The report goes to `harness/out/run_summary.md`, which is committed as the record of the latest proof run; either target overwrites it, so run `make harness` last before committing. Step logs are in `harness/out/logs/`.
 
+After those checks it runs the hot-SKU benchmark (below) and the invariant checker once more on the sharded data it leaves.
+
 The pieces also run on their own from the repo root: `python -m harness.load_checkout`, `python -m harness.idem_replay`, `bash harness/chaos_kill.sh app1 20`.
+
+## Hot-SKU sharding
+
+```sh
+make seed SCENARIO=hot-sku SHARDS=8   # one SKU, one node, 5,000 units in 8 bucket rows
+make hot-sku-bench                    # 1 vs 8 shards, 3 runs each, about 1 min; needs a running stack
+```
+
+The benchmark reseeds before every run and writes `harness/out/hot_sku.md` (committed). It exits non-zero on an error answer, on 409s above 1% of a run, or on a broken invariant; a small gain is reported, not failed.
+
+`POST /admin/skus/{sku}/shards {"node_id": ..., "count": 1-64}` (Idempotency-Key required) spreads that pair's available stock evenly over `count` shards in one transaction and answers with every shard's available/reserved/sold before and after. Reserved and sold never move. `GET /admin/shard-stats` shows, for the replica that answers, how its multi-shard reserves ended (probe hit, targeted wait, full fallback, short).
 
 ## Test-only switches
 

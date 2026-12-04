@@ -9,6 +9,9 @@
 # N counts shoppers: 70% express checkout, 20% reserve then checkout, 10% reserve and
 # abandon (the abandoned ones all start in the first ~3 s). In full mode the abandoned holds expire after 300 s, so the run takes ~6 min.
 #
+# Then the hot-SKU benchmark (1 vs 8 shards, ~1 min; reseeds before every run) and the
+# invariant checker once more, on the 8-shard data the benchmark leaves.
+#
 # Overrides: N, CONCURRENCY, SEED, DOWN_S, KILL_AFTER_ORDERS, KILL_AFTER_HELD, KILL_AT_S, PYTHON.
 # WARNING: it starts with `docker compose down -v`, which deletes the database.
 set -u -o pipefail
@@ -111,6 +114,14 @@ step "allocation benchmark against the greedy baseline (on freshly seeded flash 
 run reseed "$PYTHON" harness/datagen.py --scenario flash --seed "$SEED" || die "re-seeding failed"
 run alloc "$PYTHON" -m harness.alloc_bench --seed "$SEED"
 
+step "hot-SKU benchmark: 1 vs 8 shards (reseeds the hot-sku scenario before every run)"
+run hot_sku "$PYTHON" -m harness.hot_sku_bench --seed "$SEED"
+HOT_RC=$?
+
+step "invariants again, on the sharded hot-SKU data the benchmark left"
+run hot_invariants "$PYTHON" harness/invariant_checker.py
+HOT_CHECK_RC=$?
+
 # ---------------------------------------------------------------- the verdict
 
 # get <tag> <log name>: sets RESULT and DETAIL from that step's SUMMARY line.
@@ -157,10 +168,17 @@ row 4 "kill -9 of $KILL_SERVICE mid-run: recovered within 6 min" "$ROW4" "$EVIDE
 get dod5 alloc
 row 5 "Split-shipment rate strictly below greedy" "$RESULT" "$DETAIL"
 
-get explain explain
-if [ "$RESULT" = PASS ]; then ROW6=PENDING; else ROW6=FAIL; fi
+# Row 6 passes when the benchmark completed with the invariant intact (its own PASS, exit 0,
+# report written), the re-check of its data passes, and the explanation API passes. The
+# size of the gain is evidence, not a pass condition.
+ROW6=PASS
+get hot_sku hot_sku; HOT_DETAIL=$DETAIL
+[ "$RESULT" = PASS ] && [ "$HOT_RC" -eq 0 ] && [ -s "$OUT/hot_sku.md" ] || ROW6=FAIL
+if [ "$HOT_CHECK_RC" -eq 0 ]; then HOT_CHECK=PASS; else HOT_CHECK=FAIL; ROW6=FAIL; fi
+get explain explain; EXPLAIN_RESULT=$RESULT; EXPLAIN_DETAIL=$DETAIL
+[ "$EXPLAIN_RESULT" = PASS ] || ROW6=FAIL
 row 6 "Level 3: hot-SKU throughput gain; explanation API" "$ROW6" \
-    "hot-SKU: PENDING (Phase 5). Explanation API $RESULT: $DETAIL"
+    "hot-SKU 1 vs 8 shards: $HOT_DETAIL; invariant re-check on the 8-shard data $HOT_CHECK. Explanation API $EXPLAIN_RESULT: $EXPLAIN_DETAIL"
 
 if [ "$FAILED" -eq 0 ]; then VERDICT="no FAIL"; else VERDICT="FAIL"; fi
 block() { # block <title> <file> : a fenced copy of a log, without the SUMMARY lines
@@ -184,6 +202,10 @@ block() { # block <title> <file> : a fenced copy of a log, without the SUMMARY l
     echo "## Allocation benchmark (greedy baseline)"
     echo
     sed -n '/^|/,$p' "$OUT/alloc_bench.md"
+    echo
+    echo "## Hot-SKU benchmark (1 vs 8 shards)"
+    echo
+    sed -n '/^## Medians/,$p' "$OUT/hot_sku.md" | sed 's/^## /### /'
     printf '\n## ERROR lines in the app logs (count, event)\n\n```\n'
     if [ -s "$LOGS/app_errors.log" ]; then cat "$LOGS/app_errors.log"; else echo "none"; fi
     printf '```\n'
@@ -196,5 +218,5 @@ grep -v '^SUMMARY ' "$LOGS/load.log"
 echo
 echo "app ERROR log lines: $(wc -l <"$LOGS/app_errors_raw.log" | tr -d ' ')"
 echo "verdict: $VERDICT. Full report: $SUMMARY"
-echo "The stack is left running with freshly seeded stock; \`make up\` restores the default settings."
+echo "The stack is left running with the hot-sku stock (8 shards); \`make up\` restores the default settings."
 exit "$FAILED"

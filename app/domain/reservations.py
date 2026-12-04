@@ -9,7 +9,6 @@ import asyncpg
 
 from app import config, db
 from app.domain import allocator, idempotency, inventory
-from app.domain.inventory import BucketPick
 
 MAX_ATTEMPTS = 5
 JITTER_S = (0.005, 0.025)  # pause between lost races, so retries spread out
@@ -46,7 +45,7 @@ async def create(
     for attempt in range(MAX_ATTEMPTS):
         if attempt > 0:
             await asyncio.sleep(random.uniform(*JITTER_S))
-        snapshot, coords, safety = await inventory.read_snapshot(pool, list(lines))
+        snapshot, coords, safety, sharded = await inventory.read_snapshot(pool, list(lines))
         allocation = allocator.allocate(
             list(lines.items()), snapshot, coords, ship_to, safety=safety,
             max_expansions=config.ALLOC_MAX_EXPANSIONS, budget_ms=config.ALLOC_BUDGET_MS,
@@ -55,7 +54,7 @@ async def create(
             short_sku = allocation.unfilled_sku
             break
         try:
-            body = await _reserve_once(pool, endpoint, key, digest, cart_id, ship_to, allocation)
+            body = await _reserve_once(pool, endpoint, key, digest, cart_id, ship_to, allocation, sharded)
             return 201, body
         except LostRace as lost:
             short_sku = lost.sku  # rolled back; try again on a fresh snapshot
@@ -71,11 +70,10 @@ async def create(
 async def _reserve_once(
     pool: asyncpg.Pool, endpoint: str, key: str, digest: str,
     cart_id: str, ship_to: tuple[float, float], allocation: allocator.Allocation,
+    sharded: set[tuple[str, str]],
 ) -> dict:
     """One transaction. Any exception rolls back everything, including the key row."""
     reservation_id = uuid.uuid4()
-    # One shard per (sku, node) for now, so every pick comes from shard 0.
-    picks = [BucketPick(p.sku, p.node_id, 0, p.qty) for p in allocation.picks]
 
     async with db.transaction(pool) as conn:
         await idempotency.claim(conn, endpoint, key, digest)
@@ -86,9 +84,10 @@ async def _reserve_once(
             reservation_id, cart_id, ship_to[0], ship_to[1], config.RESERVATION_TTL_S,
         )
         # Hot rows are locked from here to commit, so this comes as late as possible.
-        short = await inventory.reserve_buckets(conn, picks)
-        if short is not None:
-            raise LostRace(short.sku)
+        # The shards are chosen here; a take across shards gives one line per shard.
+        picks, short_sku = await inventory.reserve_buckets(conn, allocation.picks, sharded)
+        if short_sku is not None:
+            raise LostRace(short_sku)
         await conn.executemany(
             "INSERT INTO reservation_lines (reservation_id, sku, node_id, shard, qty)"
             " VALUES ($1, $2, $3, $4, $5)",

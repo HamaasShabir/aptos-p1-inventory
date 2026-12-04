@@ -8,7 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app import config, db
-from app.api import checkout, health, inventory, orders, reservations
+from app.api import admin, checkout, health, inventory, orders, reservations
 from app.domain import payment_client
 from app.workers import expiry_sweeper, saga_recovery
 
@@ -52,6 +52,7 @@ app.include_router(reservations.router)
 app.include_router(inventory.router)
 app.include_router(checkout.router)
 app.include_router(orders.router)
+app.include_router(admin.router)
 
 
 @app.middleware("http")
