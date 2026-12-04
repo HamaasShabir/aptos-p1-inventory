@@ -13,6 +13,17 @@ make stress   # race, contention and sweeper tests, 10 runs each, prints the pas
 make check    # stock, order and payment invariants (run when the system is quiet)
 ```
 
+## Proof run
+
+```sh
+make harness        # real TTL (300 s), 5,000 checkouts, one replica killed for 20 s
+make harness-fast   # TTL 20 s, 1,000 checkouts, replica down for 8 s
+```
+
+Both start with `docker compose down -v`, so they **delete the database**. `harness/run_all.sh` then seeds the flash scenario (50 SKUs, 1,200 units), sends express checkouts through nginx at concurrency 300, kills app1 with SIGKILL in the middle (once 150 orders exist, at the latest after 10 s), and runs the checks: stock invariants, safety stock, PSP charge reconciliation, recovery time, idempotent replay, split rate against greedy, and the explanation API. It prints one PASS/FAIL row per item, writes `harness/out/run_summary.md` and exits non-zero on any FAIL. Step logs are in `harness/out/logs/`.
+
+The pieces also run on their own from the repo root: `python -m harness.load_checkout`, `python -m harness.idem_replay`, `bash harness/chaos_kill.sh app1 20`.
+
 ## Test-only switches
 
 All of these are ignored unless the replicas run with `TEST_MODE=1` (the `make test` targets set it; `make up` does not).

@@ -2,8 +2,8 @@
 
 | carts | n | split rate greedy → ours | avg shipments greedy → ours | avg distance km greedy → ours | greedy ms p50 / p95 / max | ours ms p50 / p95 / max | ours bound_hit |
 |---|---|---|---|---|---|---|---|
-| random | 500 | 87.6% → 1.6% | 2.83 → 1.02 | 25.6 → 17.8 | 0.05 / 0.07 / 0.11 | 0.22 / 0.31 / 0.47 | 0.0% |
-| split-prone | 500 | 86.8% → 0.0% | 2.76 → 1.00 | 20.9 → 13.9 | 0.05 / 0.07 / 0.22 | 0.21 / 0.30 / 0.51 | 0.0% |
+| random | 500 | 87.6% → 1.6% | 2.83 → 1.02 | 25.6 → 17.8 | 0.05 / 0.07 / 0.12 | 0.22 / 0.32 / 0.51 | 0.0% |
+| split-prone | 500 | 86.8% → 0.0% | 2.76 → 1.00 | 20.9 → 13.9 | 0.05 / 0.06 / 0.19 | 0.22 / 0.30 / 0.48 | 0.0% |
 
 - Stock: the `flash` scenario as found in the database (1250 stock rows). Every cart
   is allocated against the same full stock; nothing is reserved between carts.

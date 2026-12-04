@@ -144,7 +144,7 @@ The budget is 50,000 expansions or 25 ms from the start of the call. When it run
 
 `shard_count > 1` splits a SKU's stock across several rows. Reserve tries single shards starting from a random one, then falls back to taking across shards in sorted order. Release and sell use the shard recorded at reserve time. Rebalance moves only `available`. The benchmark reports throughput and p95 for 1 shard vs 8.
 
-`GET /{reservations|orders}/{id}/allocation` returns the explanation stored in `allocation_decisions` by the reserve transaction: the chosen nodes with their lines, the greedy plan, and the search stats (`k_optimal`, `expansions`, `elapsed_ms`, `bound_hit`, `split_lines`). The snapshot query returns every node that stocks a cart SKU, including ones with 0 sellable, together with its safety stock. Every node that does not ship gets one reason, checked in this order:
+`GET /{reservations|orders}/{id}/allocation` returns the explanation stored in `allocation_decisions` by the reserve transaction: the chosen nodes with their lines, the greedy plan, and the search stats (`k_optimal`, `expansions`, `elapsed_ms`, `bound_hit`, `reasons_exact`, `split_lines`). `reasons_exact` is false when the search hit its budget, so the rejection reasons are then not proven. The snapshot query returns every node that stocks a cart SKU, including ones with 0 sellable, together with its safety stock. Every node that does not ship gets one reason, checked in this order:
 
 | Reason | Meaning |
 |---|---|

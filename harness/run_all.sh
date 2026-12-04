@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# The single proof run for the definition of done: fresh stack, flash load through nginx,
+# kill -9 of one replica in the middle of it, then every check. Prints one PASS/FAIL row
+# per item, writes harness/out/run_summary.md and exits 1 on any FAIL.
+#
+#   bash harness/run_all.sh          real TTL (300 s), 5,000 checkouts, replica down 20 s
+#   FAST=1 bash harness/run_all.sh   TTL 20 s, 1,000 checkouts, replica down 8 s
+#
+# Overrides: N, CONCURRENCY, SEED, DOWN_S, KILL_AFTER_ORDERS, KILL_AT_S, PYTHON.
+# WARNING: it starts with `docker compose down -v`, which deletes the database.
+set -u -o pipefail
+
+# The folder name contains spaces and "&": every path stays quoted.
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT" || exit 1
+PYTHON="${PYTHON:-$ROOT/.venv/bin/python}"
+OUT="$ROOT/harness/out"
+LOGS="$OUT/logs"
+SUMMARY="$OUT/run_summary.md"
+
+SEED="${SEED:-42}"
+CONCURRENCY="${CONCURRENCY:-300}"
+KILL_SERVICE=app1
+QUIET_LIMIT_S=360
+# The kill comes at about T+10 s, but sooner once this many orders exist: the flash stock
+# sells out within seconds, and a kill after that would find no checkout saga to interrupt.
+KILL_AFTER_ORDERS="${KILL_AFTER_ORDERS:-150}"
+KILL_AT_S="${KILL_AT_S:-10}"
+if [ "${FAST:-0}" = "1" ]; then
+    MODE=fast; TTL=20; N="${N:-1000}"; DOWN_S="${DOWN_S:-8}"
+else
+    MODE=full; TTL=300; N="${N:-5000}"; DOWN_S="${DOWN_S:-20}"
+fi
+
+# The stack runs as `make up` would: no test switches, no forced PSP outcome.
+unset TEST_MODE CRASH_AT DB_POOL_SIZE FORCE_OUTCOME
+export RESERVATION_TTL_S="$TTL" SEED
+
+mkdir -p "$LOGS"
+rm -f "$LOGS"/*.log "$SUMMARY" "$OUT/results.jsonl" "$OUT/load_stats.json"
+
+step() { echo; echo "== $(date '+%H:%M:%S') $*"; }
+die() { echo "run_all: $*" >&2; exit 1; }
+# run <log name> <command...>: show the output and keep it.
+run() { local name="$1"; shift; "$@" 2>&1 | tee "$LOGS/$name.log"; }
+
+LOAD_PID=""
+interrupted() {
+    [ -n "$LOAD_PID" ] && kill "$LOAD_PID" 2>/dev/null
+    docker compose start "$KILL_SERVICE" >/dev/null 2>&1
+    exit 130
+}
+trap interrupted INT TERM
+
+step "reset the stack ($MODE mode, RESERVATION_TTL_S=$TTL)"
+[ -x "$PYTHON" ] || die "no Python at $PYTHON (run make harness, which creates .venv)"
+run reset docker compose down -v || die "docker compose down failed"
+run up docker compose up -d --build --wait || die "the stack did not start"
+
+step "seed the flash scenario, reset the mock PSP (random outcomes, seed $SEED)"
+run seed "$PYTHON" harness/datagen.py --scenario flash --seed "$SEED" || die "seeding failed"
+run psp_reset curl -fsS -X POST http://127.0.0.1:9000/reset \
+    -H 'Content-Type: application/json' -d '{"force_outcome": null}' || die "PSP reset failed"
+echo
+
+step "load: $N express checkouts, concurrency $CONCURRENCY (in the background)"
+"$PYTHON" -m harness.load_checkout --n "$N" --concurrency "$CONCURRENCY" --seed "$SEED" \
+    >"$LOGS/load.log" 2>&1 &
+LOAD_PID=$!
+
+step "kill $KILL_SERVICE once $KILL_AFTER_ORDERS orders exist (at the latest after $KILL_AT_S s), down $DOWN_S s"
+run trigger "$PYTHON" harness/invariant_checker.py --wait-orders "$KILL_AFTER_ORDERS" --timeout "$KILL_AT_S"
+run chaos bash "$ROOT/harness/chaos_kill.sh" "$KILL_SERVICE" "$DOWN_S"
+CHAOS_RC=$?
+# KILL_EPOCH: just before the kill (recovery time is counted from here).
+# DEAD_EPOCH: the container is confirmed dead (was the load still running then?).
+KILL_EPOCH="$(sed -n 's/.*epoch=\([0-9.]*\) killing.*/\1/p' "$LOGS/chaos.log" | head -1)"
+DEAD_EPOCH="$(sed -n 's/.*epoch=\([0-9.]*\) .* is exited.*/\1/p' "$LOGS/chaos.log" | head -1)"
+
+step "wait for the load to finish"
+wait "$LOAD_PID"
+LOAD_PID=""
+cat "$LOGS/load.log"
+[ -n "$KILL_EPOCH" ] && [ -n "$DEAD_EPOCH" ] || die "the replica was not killed, see $LOGS/chaos.log"
+run midrun "$PYTHON" -m harness.load_checkout --kill-report "$DEAD_EPOCH"
+
+step "wait until nothing is reserved and no saga is open (limit $QUIET_LIMIT_S s from the kill)"
+run quiet "$PYTHON" harness/invariant_checker.py --wait-quiet "$QUIET_LIMIT_S" --since "$KILL_EPOCH" --killed "$KILL_SERVICE"
+
+step "invariants, safety stock and charge reconciliation"
+run invariants "$PYTHON" harness/invariant_checker.py
+
+step "idempotency replay"
+run idem "$PYTHON" -m harness.idem_replay --seed "$SEED"
+
+step "allocation explanation API"
+run explain "$PYTHON" harness/invariant_checker.py --explain-sample 100 --seed "$SEED"
+
+# Not a PASS/FAIL row: anything the replicas themselves logged as an error.
+docker compose logs --no-log-prefix app1 app2 2>/dev/null | grep '"level": "ERROR"' >"$LOGS/app_errors_raw.log"
+sed -n 's/.*"event": "\([^"]*\)".*/\1/p' "$LOGS/app_errors_raw.log" | sort | uniq -c >"$LOGS/app_errors.log"
+
+step "allocation benchmark against the greedy baseline (on freshly seeded flash stock)"
+run reseed "$PYTHON" harness/datagen.py --scenario flash --seed "$SEED" || die "re-seeding failed"
+run alloc "$PYTHON" -m harness.alloc_bench --seed "$SEED"
+
+# ---------------------------------------------------------------- the verdict
+
+# get <tag> <log name>: sets RESULT and DETAIL from that step's SUMMARY line.
+get() {
+    local line
+    line="$(grep "^SUMMARY $1 " "$LOGS/$2.log" | tail -1)"
+    if [ -z "$line" ]; then
+        RESULT=FAIL
+        DETAIL="the step gave no result, see harness/out/logs/$2.log"
+    else
+        line="${line#SUMMARY $1 }"
+        RESULT="${line%% *}"
+        DETAIL="${line#* }"
+    fi
+}
+
+FAILED=0
+TABLE="| # | Definition of done | Result | Evidence |
+|---|---|---|---|"
+row() { # row <number> <name> <result> <evidence>
+    [ "$3" = FAIL ] && FAILED=1
+    TABLE="$TABLE
+| $1 | $2 | $3 | $4 |"
+}
+
+get dod1 invariants; INVARIANT=$RESULT
+row 1 "Stock invariant, per (SKU, node) and per bucket" "$RESULT" "$DETAIL"
+get dod2 invariants
+row 2 "Safety stock kept; no allocation without stock; PSP charges match orders" "$RESULT" "$DETAIL"
+get dod3 idem
+row 3 "Idempotent replay: no new orders, same answers" "$RESULT" "$DETAIL"
+
+ROW4=PASS
+EVIDENCE=""
+for source in quiet:quiet midrun:midrun dod4:invariants load:load; do
+    get "${source%%:*}" "${source##*:}"
+    [ "$RESULT" = PASS ] || ROW4=FAIL
+    EVIDENCE="$EVIDENCE${EVIDENCE:+; }$DETAIL"
+done
+[ "$CHAOS_RC" -eq 0 ] || { ROW4=FAIL; EVIDENCE="$EVIDENCE; $KILL_SERVICE did not come back healthy"; }
+[ "$INVARIANT" = PASS ] || { ROW4=FAIL; EVIDENCE="$EVIDENCE; stock invariant broken (row 1)"; }
+row 4 "kill -9 of $KILL_SERVICE mid-run: recovered within 6 min" "$ROW4" "$EVIDENCE"
+
+get dod5 alloc
+row 5 "Split-shipment rate strictly below greedy" "$RESULT" "$DETAIL"
+
+get explain explain
+if [ "$RESULT" = PASS ]; then ROW6=PENDING; else ROW6=FAIL; fi
+row 6 "Level 3: hot-SKU throughput gain; explanation API" "$ROW6" \
+    "hot-SKU: PENDING (Phase 5). Explanation API $RESULT: $DETAIL"
+
+if [ "$FAILED" -eq 0 ]; then VERDICT="no FAIL"; else VERDICT="FAIL"; fi
+block() { # block <title> <file> : a fenced copy of a log, without the SUMMARY lines
+    printf '\n## %s\n\n```\n' "$1"
+    grep -v '^SUMMARY ' "$2"
+    printf '```\n'
+}
+{
+    echo "# Harness run summary"
+    echo
+    echo "$MODE mode: $N checkouts, concurrency $CONCURRENCY, seed $SEED, RESERVATION_TTL_S=$TTL."
+    echo "Finished $(date -u '+%Y-%m-%dT%H:%M:%SZ'). Verdict: $VERDICT."
+    echo
+    echo "$TABLE"
+    block "Load" "$LOGS/load.log"
+    cat "$LOGS/trigger.log" "$LOGS/chaos.log" >"$LOGS/kill.log"
+    block "Replica kill" "$LOGS/kill.log"
+    block "Invariant checks" "$LOGS/invariants.log"
+    block "Idempotency replay" "$LOGS/idem.log"
+    echo
+    echo "## Allocation benchmark (greedy baseline)"
+    echo
+    sed -n '/^|/,$p' "$OUT/alloc_bench.md"
+    printf '\n## ERROR lines in the app logs (count, event)\n\n```\n'
+    if [ -s "$LOGS/app_errors.log" ]; then cat "$LOGS/app_errors.log"; else echo "none"; fi
+    printf '```\n'
+} >"$SUMMARY"
+
+step "result ($MODE mode)"
+echo "$TABLE"
+echo
+grep -v '^SUMMARY ' "$LOGS/load.log"
+echo
+echo "app ERROR log lines: $(wc -l <"$LOGS/app_errors_raw.log" | tr -d ' ')"
+echo "verdict: $VERDICT. Full report: $SUMMARY"
+echo "The stack is left running with freshly seeded stock; \`make up\` restores the default settings."
+exit "$FAILED"

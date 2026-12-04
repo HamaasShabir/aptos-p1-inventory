@@ -13,7 +13,7 @@ SHORT_TTL_ENV := $(TEST_ENV) RESERVATION_TTL_S=$(TEST_TTL_S)
 
 # All paths are relative and quoted: the folder name contains spaces and "&".
 
-.PHONY: up down reset seed check alloc-bench test test-main test-expiry stress logs psql
+.PHONY: up down reset seed check alloc-bench harness harness-fast test test-main test-expiry stress logs psql
 
 up:
 	$(COMPOSE_UP)
@@ -34,6 +34,13 @@ check: $(VENV)/.installed
 # Reads the flash stock from the DB (make seed SCENARIO=flash first); writes harness/out/alloc_bench.md.
 alloc-bench: $(VENV)/.installed
 	"$(VENV)/bin/python" -m harness.alloc_bench --seed "$(SEED)" --db-url "$(DB_URL)"
+
+# The end-to-end proof run (harness/run_all.sh). Both targets DELETE the database first.
+harness: $(VENV)/.installed
+	SEED="$(SEED)" bash "harness/run_all.sh"
+
+harness-fast: $(VENV)/.installed
+	FAST=1 SEED="$(SEED)" bash "harness/run_all.sh"
 
 # Two passes: most tests need reservations that stay put; expiry tests need a short TTL.
 test: test-main

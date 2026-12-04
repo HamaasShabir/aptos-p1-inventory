@@ -145,7 +145,10 @@ ALLOCATION_SQL = """
 
 
 async def get_allocation(pool: asyncpg.Pool, reservation_id: uuid.UUID) -> dict | None:
-    """The allocator's explanation, stored in the same tx that took the stock."""
+    """The allocator's explanation, stored in the same tx that took the stock.
+
+    search.reasons_exact is false when the search hit its budget; see allocator.explain().
+    """
     row = await pool.fetchrow(ALLOCATION_SQL, reservation_id)
     if row is None:
         return None

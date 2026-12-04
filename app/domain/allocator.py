@@ -244,6 +244,7 @@ def allocate(
         "expansions": search.expansions,
         "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
         "bound_hit": search.out_of_budget,
+        "reasons_exact": not search.out_of_budget,
         "split_lines": split_skus,
     }
     chosen, rejected, greedy_summary = explain(
@@ -268,6 +269,9 @@ def explain(
                               found that plan no better (when bound_hit is false)
       more_shipments          swapping it one-for-one for any chosen node leaves lines
                               uncovered, so using it needs another shipment
+
+    search["reasons_exact"] is false when the search budget ran out (bound_hit): the
+    plan is then not proven best, so a longer_distance reason in particular may be wrong.
     """
     wanted = dict(lines)
     split_skus = search["split_lines"]

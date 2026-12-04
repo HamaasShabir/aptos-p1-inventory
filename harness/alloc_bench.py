@@ -175,6 +175,11 @@ def main() -> None:
     failed = [name for name, r in results.items() if not r["ours"]["split_pct"] < r["greedy"]["split_pct"]]
     print("\nPASS: split rate strictly below greedy in both sets" if not failed
           else f"\nFAIL: split rate not below greedy in {', '.join(failed)}")
+    rates = "; ".join(
+        f"{name} carts: greedy {r['greedy']['split_pct']:.1f}% -> ours {r['ours']['split_pct']:.1f}%"
+        for name, r in results.items()
+    )
+    print(f"SUMMARY dod5 {'FAIL' if failed else 'PASS'} split-shipment rate, {rates}")
     sys.exit(1 if failed else 0)
 
 

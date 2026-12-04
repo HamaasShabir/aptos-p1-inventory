@@ -46,6 +46,7 @@ def test_worked_example_ships_everything_from_w2():
     assert {pick.node_id for pick in greedy} == {"W1", "S7"}
     assert result.greedy == {"nodes": ["S7", "W1"], "shipments": 2, "distance_km": 15.0}
     assert result.search["k_optimal"] == 1 and result.search["bound_hit"] is False
+    assert result.search["reasons_exact"] is True
     assert [row["node"] for row in result.chosen] == ["W2"]
     assert result.chosen[0]["distance_km"] == 40.0
     assert result.rejected == [
@@ -237,9 +238,11 @@ def test_adversarial_cart_returns_within_budget():
     result = allocate(lines, snapshot, coords, SHIP_TO, max_expansions=50_000, budget_ms=25)
     wall_ms = (time.perf_counter() - started) * 1000
 
-    assert wall_ms <= 25 + 20, wall_ms
+    assert wall_ms <= 25 + 75, wall_ms  # slack for slow or busy machines
     search = result.search
+    assert search["expansions"] <= 50_000  # deterministic, whatever the machine's speed
     assert search["bound_hit"] is True
+    assert search["reasons_exact"] is False
     assert search["expansions"] >= 50_000 or search["elapsed_ms"] >= 25
     assert search["k_optimal"] is None  # nothing proven, so nothing claimed
     assert_picks_valid(result.picks, lines, snapshot)

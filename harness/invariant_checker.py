@@ -2,16 +2,28 @@
 
 Run it when the system is quiet: the PSP's charge list is read just before the database
 snapshot, so a saga that moves in between would show up as a false FAIL.
+
+Checks are grouped by the definition-of-done (DoD) row they prove. Lines starting with
+SUMMARY are what harness/run_all.sh reads.
+
+Other modes, used by run_all.sh:
+  --wait-orders N --timeout S   return as soon as N orders exist, or after S seconds
+  --wait-quiet S --since EPOCH  wait until nothing is reserved and every saga is terminal,
+                                at most S seconds after EPOCH (--killed names the dead replica)
+  --explain-sample N            GET /orders/{id}/allocation for N CONFIRMED orders
 """
 import argparse
 import asyncio
+import random
 import sys
+import time
 
 import asyncpg
 import httpx
 
 DEFAULT_DB_URL = "postgresql://aptos:aptos@127.0.0.1:5433/aptos"
 DEFAULT_PAYMENT_URL = "http://127.0.0.1:9000"
+DEFAULT_BASE_URL = "http://127.0.0.1:8080"
 TERMINAL = "('CONFIRMED', 'PAYMENT_DECLINED', 'FAILED_REFUNDED', 'MANUAL_REVIEW')"
 SAMPLE_ROWS = 5
 
@@ -30,7 +42,9 @@ EXPECTED_PER_BUCKET = """
     WHERE COALESCE(b.{column}, 0) <> COALESCE(e.{column}, 0)
 """
 
-# (name, query that returns one row per violation)
+# Each check is (name, query that returns one row per violation).
+
+# DoD 1: stock adds up, and orders, sagas and reservations agree.
 STOCK_CHECKS = [
     (
         "per (sku,node): available+reserved+sold = initial_sellable",
@@ -56,20 +70,80 @@ STOCK_CHECKS = [
         "SELECT id, expires_at FROM reservations"
         " WHERE status = 'HELD' AND expires_at < now() - interval '10 seconds'",
     ),
-]
-
-
-ORDER_CHECKS = [
     (
         "orders.status = sagas.step",
         "SELECT o.id, o.status, s.step FROM orders o FULL JOIN sagas s ON s.order_id = o.id"
         " WHERE o.status IS DISTINCT FROM s.step",
     ),
     (
-        "no FAILED_REFUNDED order has shipments",
-        "SELECT o.id, count(*) AS shipments FROM orders o JOIN shipments s ON s.order_id = o.id"
-        " WHERE o.status = 'FAILED_REFUNDED' GROUP BY o.id",
+        "each order's reservation is in the matching state",
+        """
+        SELECT o.id, o.status AS order_status, r.status AS reservation_status
+        FROM orders o LEFT JOIN reservations r ON r.id = o.reservation_id
+        WHERE r.status IS DISTINCT FROM CASE o.status
+            WHEN 'CONFIRMED' THEN 'CONSUMED'
+            WHEN 'PAYMENT_DECLINED' THEN 'RELEASED'
+            WHEN 'FAILED_REFUNDED' THEN 'RELEASED'
+            ELSE 'IN_CHECKOUT'
+        END
+        """,
     ),
+]
+
+# DoD 2, the stock half: safety stock untouched, nothing allocated from where it is not.
+ALLOCATION_CHECKS = [
+    (
+        "no node below safety stock: reserved+sold <= initial_sellable",
+        """
+        SELECT sku, node_id, m.safety_stock, m.initial_sellable, SUM(b.reserved + b.sold) AS committed
+        FROM stock_meta m JOIN stock_buckets b USING (sku, node_id)
+        GROUP BY sku, node_id, m.safety_stock, m.initial_sellable
+        HAVING SUM(b.reserved + b.sold) > m.initial_sellable
+        """,
+    ),
+    (
+        "no order allocated to a node without sellable stock",
+        """
+        SELECT o.id AS order_id, l.sku, l.node_id, l.qty
+        FROM orders o
+        JOIN reservation_lines l ON l.reservation_id = o.reservation_id
+        LEFT JOIN stock_meta m ON m.sku = l.sku AND m.node_id = l.node_id
+        WHERE m.sku IS NULL OR l.qty > m.initial_sellable
+        """,
+    ),
+    (
+        "shipments = reserved lines for CONFIRMED orders, none for others",
+        """
+        WITH ordered AS (
+            SELECT o.id AS order_id, l.node_id, l.sku, SUM(l.qty) AS qty
+            FROM orders o JOIN reservation_lines l ON l.reservation_id = o.reservation_id
+            WHERE o.status = 'CONFIRMED'
+            GROUP BY o.id, l.node_id, l.sku
+        ), shipped AS (
+            SELECT s.order_id, s.node_id, l.sku, SUM(l.qty) AS qty
+            FROM shipments s JOIN shipment_lines l ON l.shipment_id = s.id
+            GROUP BY s.order_id, s.node_id, l.sku
+        )
+        SELECT order_id, node_id, sku, ordered.qty AS ordered, shipped.qty AS shipped
+        FROM ordered FULL JOIN shipped USING (order_id, node_id, sku)
+        WHERE ordered.qty IS DISTINCT FROM shipped.qty
+        """,
+    ),
+    (
+        "order amount = reserved qty x price",
+        """
+        SELECT o.id, o.amount_minor, SUM(l.qty * s.price_minor) AS from_lines
+        FROM orders o
+        LEFT JOIN reservation_lines l ON l.reservation_id = o.reservation_id
+        LEFT JOIN skus s ON s.id = l.sku
+        GROUP BY o.id, o.amount_minor
+        HAVING o.amount_minor IS DISTINCT FROM SUM(l.qty * s.price_minor)
+        """,
+    ),
+]
+
+# DoD 4: nothing is left for a person, and nothing is stuck.
+RECOVERY_CHECKS = [
     ("no MANUAL_REVIEW order", "SELECT id, amount_minor FROM orders WHERE status = 'MANUAL_REVIEW'"),
     (
         "no saga non-terminal for over 6 min",
@@ -78,10 +152,12 @@ ORDER_CHECKS = [
     ),
 ]
 
+SQL_CHECKS_BY_DOD = {1: STOCK_CHECKS, 2: ALLOCATION_CHECKS, 4: RECOVERY_CHECKS}
+
 
 async def fetch_charges(payment_url: str) -> list[dict]:
     """Every charge the PSP knows: {key, status, amount, refunded}. key = order_id."""
-    async with httpx.AsyncClient(base_url=payment_url, timeout=10) as client:
+    async with httpx.AsyncClient(base_url=payment_url, timeout=30) as client:
         response = await client.get("/charges")
         response.raise_for_status()
         return response.json()["charges"]
@@ -89,7 +165,8 @@ async def fetch_charges(payment_url: str) -> list[dict]:
 
 async def payment_checks(conn: asyncpg.Connection, charges: list[dict]) -> list[tuple[str, list]]:
     """DoD #2: every charge maps to one CONFIRMED order or was refunded, and back."""
-    status_of = {str(row["id"]): row["status"] for row in await conn.fetch("SELECT id, status FROM orders")}
+    orders = {str(row["id"]): row for row in await conn.fetch("SELECT id, status, amount_minor FROM orders")}
+    status_of = {order_id: row["status"] for order_id, row in orders.items()}
     charged = {c["key"]: c for c in charges if c["status"] == "CHARGED"}
     charge_without_order = [
         c for c in charged.values()
@@ -104,23 +181,38 @@ async def payment_checks(conn: asyncpg.Connection, charges: list[dict]) -> list[
         for order_id, status in status_of.items()
         if status == "CONFIRMED" and (order_id not in charged or charged[order_id]["refunded"])
     ]
+    wrong_amount = [
+        {"order_id": key, "charged": c["amount"], "order": orders[key]["amount_minor"]}
+        for key, c in charged.items()
+        if key in orders and c["amount"] != orders[key]["amount_minor"]
+    ]
     return [
         ("every CHARGED charge: one CONFIRMED order, or refunded", charge_without_order),
         ("every CONFIRMED order: exactly one unrefunded charge", confirmed_without_charge),
+        ("every charge is for the order's amount", wrong_amount),
     ]
 
 
-async def run_checks(db_url: str, payment_url: str = DEFAULT_PAYMENT_URL) -> list[tuple[str, list]]:
-    """[(check name, violating rows)]. All database checks read one consistent snapshot."""
+async def run_checks_by_dod(db_url: str, payment_url: str) -> dict[int, list[tuple[str, list]]]:
+    """{DoD row: [(check name, violating rows)]}. All database checks read one snapshot."""
     charges = await fetch_charges(payment_url)
     conn = await asyncpg.connect(db_url)
     try:
         async with conn.transaction(isolation="repeatable_read", readonly=True):
-            results = [(name, await conn.fetch(sql)) for name, sql in STOCK_CHECKS + ORDER_CHECKS]
-            results += await payment_checks(conn, charges)
+            results = {
+                row: [(name, await conn.fetch(sql)) for name, sql in checks]
+                for row, checks in SQL_CHECKS_BY_DOD.items()
+            }
+            results[2] += await payment_checks(conn, charges)
     finally:
         await conn.close()
     return results
+
+
+async def run_checks(db_url: str, payment_url: str = DEFAULT_PAYMENT_URL) -> list[tuple[str, list]]:
+    """[(check name, violating rows)] for every check."""
+    by_dod = await run_checks_by_dod(db_url, payment_url)
+    return [result for results in by_dod.values() for result in results]
 
 
 def print_table(results: list[tuple[str, list]]) -> None:
@@ -132,14 +224,177 @@ def print_table(results: list[tuple[str, list]]) -> None:
             print(f"    {dict(row)}")
 
 
+async def totals(db_url: str, payment_url: str) -> dict[int, str]:
+    """One line of context per DoD row, so a PASS shows how much it actually covered."""
+    charges = await fetch_charges(payment_url)
+    conn = await asyncpg.connect(db_url)
+    try:
+        stock = await conn.fetchrow(
+            "SELECT count(DISTINCT sku) AS skus, count(DISTINCT (sku, node_id)) AS pairs,"
+            " SUM(available) AS available, SUM(reserved) AS reserved, SUM(sold) AS sold FROM stock_buckets"
+        )
+        orders = await conn.fetch("SELECT status, count(*) AS n FROM orders GROUP BY status")
+    finally:
+        await conn.close()
+    count = {row["status"]: row["n"] for row in orders}
+    charged = [c for c in charges if c["status"] == "CHARGED"]
+    return {
+        1: f"{stock['skus']} SKUs, {stock['pairs']} (sku,node): sold {stock['sold']} + reserved"
+           f" {stock['reserved']} + available {stock['available']}",
+        2: f"{sum(count.values())} orders, {count.get('CONFIRMED', 0)} CONFIRMED;"
+           f" {len(charged)} charges, {sum(c['refunded'] for c in charged)} refunded",
+        4: f"MANUAL_REVIEW {count.get('MANUAL_REVIEW', 0)}",
+    }
+
+
+async def check_all(db_url: str, payment_url: str) -> bool:
+    by_dod = await run_checks_by_dod(db_url, payment_url)
+    print_table([result for results in by_dod.values() for result in results])
+    context = await totals(db_url, payment_url)
+    for row, results in by_dod.items():
+        failed = [f"{name} ({len(rows)})" for name, rows in results if rows]
+        detail = f"{len(results) - len(failed)}/{len(results)} checks; {context[row]}"
+        if failed:
+            detail += "; failed: " + ", ".join(failed)
+        manual = [str(r["id"]) for name, rows in results if name == "no MANUAL_REVIEW order" for r in rows]
+        if manual:
+            detail += "; MANUAL_REVIEW orders: " + " ".join(manual)
+        print(f"SUMMARY dod{row} {'FAIL' if failed else 'PASS'} {detail}")
+    return not any(rows for results in by_dod.values() for _, rows in results)
+
+
+# ---------------------------------------------------------------- waiting
+
+async def wait_orders(db_url: str, count: int, timeout_s: float) -> bool:
+    """Until `count` orders exist or the time is up. Always succeeds: it is only a trigger."""
+    conn = await asyncpg.connect(db_url)
+    started = time.monotonic()
+    try:
+        while True:
+            seen = await conn.fetchval("SELECT count(*) FROM orders")
+            waited = time.monotonic() - started
+            if seen >= count or waited >= timeout_s:
+                break
+            await asyncio.sleep(0.05)
+    finally:
+        await conn.close()
+    print(f"{seen} orders after {waited:.1f} s")
+    return True
+
+
+QUIET_SQL = f"""
+    SELECT (SELECT COALESCE(SUM(reserved), 0) FROM stock_buckets) AS reserved,
+           (SELECT count(*) FROM sagas WHERE step NOT IN {TERMINAL}) AS open_sagas
+"""
+
+# Sagas whose lease the killed replica still held, and when the last of them finished.
+# clock_timestamp() - $3 turns the database's timestamps into the harness's clock.
+TAKEOVER_SQL = f"""
+    SELECT count(DISTINCT t.order_id) AS sagas,
+           count(DISTINCT f.order_id) AS finished,
+           EXTRACT(EPOCH FROM max(f.at))::float8 - $3 - $2 AS last_finished_s
+    FROM saga_log t
+    LEFT JOIN saga_log f ON f.order_id = t.order_id AND f.to_step IN {TERMINAL}
+                        AND f.from_step IS DISTINCT FROM f.to_step
+    WHERE t.detail->>'event' = 'takeover' AND t.detail->>'previous_owner' = $1
+      AND EXTRACT(EPOCH FROM t.at)::float8 - $3 >= $2
+"""
+
+
+async def wait_quiet(db_url: str, limit_s: float, since: float, killed: str) -> bool:
+    """DoD 4: reserved = 0 and no saga still open, within limit_s of the kill."""
+    conn = await asyncpg.connect(db_url)
+    try:
+        next_report = 0.0
+        while True:
+            state = await conn.fetchrow(QUIET_SQL)
+            elapsed = time.time() - since
+            quiet = state["reserved"] == 0 and state["open_sagas"] == 0
+            if quiet or elapsed >= limit_s:
+                break
+            if elapsed >= next_report:
+                print(f"t+{elapsed:.0f} s: reserved={state['reserved']} open sagas={state['open_sagas']}", flush=True)
+                next_report = elapsed + 15
+            await asyncio.sleep(0.5)
+        db_ahead_s = await conn.fetchval("SELECT EXTRACT(EPOCH FROM clock_timestamp())::float8") - time.time()
+        # -1 s: slack for the error in estimating the database's clock.
+        taken = await conn.fetchrow(TAKEOVER_SQL, killed, since - 1, db_ahead_s)
+    finally:
+        await conn.close()
+    ok = quiet and elapsed <= limit_s
+    detail = (
+        f"quiet {elapsed:.1f} s after the kill (limit {limit_s:.0f} s): reserved={state['reserved']},"
+        f" open sagas={state['open_sagas']}; sagas taken over from {killed}: {taken['sagas']}"
+    )
+    if taken["sagas"]:
+        detail += f", {taken['finished']} of them final"
+    if taken["finished"]:
+        detail += f", the last one {taken['last_finished_s']:.0f} s after the kill"
+    print(f"SUMMARY quiet {'PASS' if ok else 'FAIL'} {detail}")
+    return ok
+
+
+# ---------------------------------------------------------------- explanation API
+
+async def explain_problem(client: httpx.AsyncClient, conn: asyncpg.Connection, order_id) -> str | None:
+    """None if the order's explanation is served and names exactly the nodes that shipped."""
+    response = await client.get(f"/orders/{order_id}/allocation")
+    if response.status_code != 200:
+        return f"HTTP {response.status_code}"
+    body = response.json()
+    missing = {"chosen", "rejected", "greedy", "search"} - body.keys()
+    if missing:
+        return f"missing {sorted(missing)}"
+    rows = await conn.fetch("SELECT node_id FROM shipments WHERE order_id = $1", order_id)
+    chosen = sorted(row["node"] for row in body["chosen"])
+    shipped = sorted(row["node_id"] for row in rows)
+    return None if chosen == shipped else f"explains {chosen} but shipped from {shipped}"
+
+
+async def explain_sample(db_url: str, base_url: str, count: int, seed: int) -> bool:
+    conn = await asyncpg.connect(db_url)
+    try:
+        rows = await conn.fetch("SELECT id FROM orders WHERE status = 'CONFIRMED' ORDER BY id")
+        sample = random.Random(seed).sample([row["id"] for row in rows], min(count, len(rows)))
+        problems = []
+        async with httpx.AsyncClient(base_url=base_url, timeout=15) as client:
+            for order_id in sample:
+                problem = await explain_problem(client, conn, order_id)
+                if problem:
+                    problems.append(f"{order_id}: {problem}")
+    finally:
+        await conn.close()
+    for line in problems[:SAMPLE_ROWS]:
+        print(line)
+    ok = bool(sample) and not problems
+    print(f"SUMMARY explain {'PASS' if ok else 'FAIL'} {len(sample) - len(problems)}/{len(sample)} sampled"
+          f" CONFIRMED orders (of {len(rows)}): 200, nodes match the shipments")
+    return ok
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db-url", default=DEFAULT_DB_URL)
     parser.add_argument("--payment-url", default=DEFAULT_PAYMENT_URL)
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    parser.add_argument("--seed", type=int, default=42)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--wait-orders", type=int, metavar="N")
+    mode.add_argument("--wait-quiet", type=float, metavar="SECONDS")
+    mode.add_argument("--explain-sample", type=int, metavar="N")
+    parser.add_argument("--timeout", type=float, default=10, help="for --wait-orders")
+    parser.add_argument("--since", type=float, help="for --wait-quiet: epoch time of the kill")
+    parser.add_argument("--killed", default="app1", help="for --wait-quiet")
     args = parser.parse_args()
-    results = asyncio.run(run_checks(args.db_url, args.payment_url))
-    print_table(results)
-    sys.exit(1 if any(rows for _, rows in results) else 0)
+    if args.wait_orders is not None:
+        job = wait_orders(args.db_url, args.wait_orders, args.timeout)
+    elif args.wait_quiet is not None:
+        job = wait_quiet(args.db_url, args.wait_quiet, args.since or time.time(), args.killed)
+    elif args.explain_sample is not None:
+        job = explain_sample(args.db_url, args.base_url, args.explain_sample, args.seed)
+    else:
+        job = check_all(args.db_url, args.payment_url)
+    sys.exit(0 if asyncio.run(job) else 1)
 
 
 if __name__ == "__main__":
