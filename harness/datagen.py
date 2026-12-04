@@ -1,0 +1,135 @@
+"""Seed the database with a scenario. Truncates all data first."""
+import argparse
+import asyncio
+import math
+import random
+
+import asyncpg
+
+DEFAULT_DB_URL = "postgresql://aptos:aptos@127.0.0.1:5433/aptos"
+DEFAULT_SEED = 42
+
+CITY_LAT, CITY_LON = 12.9716, 77.5946  # Bengaluru
+SHIP_TO = (CITY_LAT, CITY_LON)         # ship-to point of the worked examples
+EARTH_RADIUS_KM = 6371.0088
+
+DATA_TABLES = (
+    "nodes, skus, stock_meta, stock_buckets, reservations, reservation_lines, orders, "
+    "sagas, saga_log, shipments, shipment_lines, allocation_decisions, idempotency_keys"
+)
+
+# Each builder returns (nodes, skus, stock):
+#   nodes: (id, kind, lat, lon)
+#   skus:  (id, price_minor)
+#   stock: (sku, node_id, safety_stock, initial_sellable)
+
+
+def north_of_ship_to(km: float) -> tuple[float, float]:
+    """A point exactly `km` away along the meridian (negative km = south)."""
+    return CITY_LAT + math.degrees(km / EARTH_RADIUS_KM), CITY_LON
+
+
+def random_point(rng: random.Random) -> tuple[float, float]:
+    """A point within roughly 25 km north/south and east/west of the city centre."""
+    return CITY_LAT + rng.uniform(-0.22, 0.22), CITY_LON + rng.uniform(-0.23, 0.23)
+
+
+def scatter(rng: random.Random, units: int, places: list[str]) -> dict[str, int]:
+    """Drop `units` one at a time onto random places."""
+    counts = {place: 0 for place in places}
+    for _ in range(units):
+        counts[rng.choice(places)] += 1
+    return counts
+
+
+def flash(rng: random.Random):
+    warehouses = [f"WH{i}" for i in range(1, 6)]
+    stores = [f"ST{i:03d}" for i in range(1, 201)]
+    nodes = [(n, "WAREHOUSE", *random_point(rng)) for n in warehouses]
+    nodes += [(n, "STORE", *random_point(rng)) for n in stores]
+
+    skus, stock = [], []
+    for i in range(1, 51):
+        sku = f"SKU{i:03d}"
+        skus.append((sku, rng.randrange(99, 5000) * 100))
+        # 24 sellable units per SKU (1,200 in total): half in warehouses, half in 20 stores.
+        for node, qty in scatter(rng, 12, warehouses).items():
+            stock.append((sku, node, 0, qty))
+        for node, qty in scatter(rng, 12, rng.sample(stores, 20)).items():
+            stock.append((sku, node, rng.randint(0, 2), qty))
+    return nodes, skus, stock
+
+
+def worked_examples(rng: random.Random):
+    nodes = [
+        ("W1", "WAREHOUSE", *north_of_ship_to(10)),
+        ("S7", "STORE", *north_of_ship_to(-5)),
+        ("W2", "WAREHOUSE", *north_of_ship_to(40)),
+    ]
+    skus = [("A", 49900), ("B", 129900), ("C", 19900)]
+    stock = [
+        ("A", "W1", 0, 10),
+        ("B", "W1", 0, 10),
+        ("A", "S7", 2, 1),  # 3 on hand, safety stock 2
+        ("C", "S7", 0, 10),
+        ("A", "W2", 0, 10),
+        ("B", "W2", 0, 10),
+        ("C", "W2", 0, 10),
+    ]
+    return nodes, skus, stock
+
+
+def hot_sku(rng: random.Random):
+    nodes = [("WH1", "WAREHOUSE", *north_of_ship_to(10))]
+    skus = [("HOT", 99900)]
+    stock = [("HOT", "WH1", 0, 5000)]
+    return nodes, skus, stock
+
+
+SCENARIOS = {"flash": flash, "worked-examples": worked_examples, "hot-sku": hot_sku}
+
+
+async def seed_db(db_url: str, scenario: str, seed: int = DEFAULT_SEED) -> None:
+    """Wipe all data and load one scenario, in a single transaction."""
+    nodes, skus, stock = SCENARIOS[scenario](random.Random(seed))
+    conn = await asyncpg.connect(db_url)
+    try:
+        async with conn.transaction():
+            await conn.execute(f"TRUNCATE {DATA_TABLES} RESTART IDENTITY")
+            await conn.executemany(
+                "INSERT INTO nodes (id, kind, lat, lon) VALUES ($1, $2, $3, $4)", nodes
+            )
+            await conn.executemany("INSERT INTO skus (id, price_minor) VALUES ($1, $2)", skus)
+            await conn.executemany(
+                "INSERT INTO stock_meta (sku, node_id, safety_stock, initial_sellable, shard_count)"
+                " VALUES ($1, $2, $3, $4, 1)",
+                stock,
+            )
+            await conn.executemany(
+                "INSERT INTO stock_buckets (sku, node_id, shard, available, reserved, sold)"
+                " VALUES ($1, $2, 0, $3, 0, 0)",
+                [(sku, node, sellable) for sku, node, _safety, sellable in stock],
+            )
+    finally:
+        await conn.close()
+
+    total = sum(sellable for *_, sellable in stock)
+    print(
+        f"seeded {scenario} (seed={seed}): {len(nodes)} nodes, {len(skus)} skus, "
+        f"{len(stock)} stock rows, {total} sellable units"
+    )
+    if scenario == "worked-examples":
+        print(f"ship-to: lat={SHIP_TO[0]} lon={SHIP_TO[1]}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scenario", choices=SCENARIOS, required=True)
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--db-url", default=DEFAULT_DB_URL)
+    args = parser.parse_args()
+    asyncio.run(seed_db(args.db_url, args.scenario, args.seed))
+
+
+if __name__ == "__main__":
+    main()
