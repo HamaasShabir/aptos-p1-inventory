@@ -55,7 +55,8 @@ CREATE TABLE reservation_lines (
     sku            text     NOT NULL,
     node_id        text     NOT NULL,
     shard          smallint NOT NULL,
-    qty            int      NOT NULL CHECK (qty > 0)
+    qty            int      NOT NULL CHECK (qty > 0),
+    PRIMARY KEY (reservation_id, sku, node_id, shard)
 );
 
 CREATE TABLE orders (
@@ -89,18 +90,21 @@ CREATE TABLE saga_log (
     at        timestamptz NOT NULL DEFAULT now(),
     detail    jsonb
 );
+CREATE INDEX saga_log_order ON saga_log (order_id);
 
 CREATE TABLE shipments (
     id       uuid PRIMARY KEY,
     order_id uuid NOT NULL,
     node_id  text NOT NULL
 );
+CREATE INDEX shipments_order ON shipments (order_id);
 
 CREATE TABLE shipment_lines (
     shipment_id uuid NOT NULL,
     sku         text NOT NULL,
     qty         int  NOT NULL
 );
+CREATE INDEX shipment_lines_shipment ON shipment_lines (shipment_id);
 
 CREATE TABLE allocation_decisions (
     reservation_id uuid  PRIMARY KEY,

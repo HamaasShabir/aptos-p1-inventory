@@ -28,6 +28,16 @@ def reseed():
 
 
 @pytest.fixture
+def load():
+    """await load(nodes, skus, stock): wipes all data and inserts a custom fixture."""
+    async def _load(nodes: list, skus: list, stock: list):
+        await datagen.load_stock(DB_URL, nodes, skus, stock)
+
+    return _load
+
+
+@pytest.fixture
 async def client():
-    async with httpx.AsyncClient(base_url=BASE_URL, timeout=15) as client:
+    limits = httpx.Limits(max_connections=400)
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=30, limits=limits) as client:
         yield client

@@ -10,7 +10,7 @@
 ## 2. Assumptions
 
 - One region; INR in integer paise.
-- Distance is haversine, in integer metres.
+- Distance is haversine, compared in integer metres; the API shows km (1 dp).
 - POS is out of scope; safety stock protects it.
 - The PSP supports idempotency keys and status lookup.
 - Carts have 1–30 lines. Clients retry with the same key.
@@ -29,7 +29,7 @@ nginx round-robins and never retries a POST. Each replica runs a sweeper and sag
 
 ## 4. Data model and invariants
 
-`stock_buckets(sku, node_id, shard, available, reserved, sold)` holds sellable stock only, and all counts are `>= 0`. Safety stock stays in `stock_meta`, so online orders can't touch it. For example, S7 has 3 on hand and safety stock 2, so its `initial_sellable` is 1. `reservation_lines` records the exact bucket and shard each line holds.
+`stock_buckets(sku, node_id, shard, available, reserved, sold)` holds sellable stock only, and all counts are `>= 0`. Safety stock stays in `stock_meta`, so online orders can't touch it. For example, S7 has 3 on hand and safety stock 2, so its `initial_sellable` is 1. `reservation_lines` records the exact bucket and shard each line holds (primary key: reservation, SKU, node, shard). In `GET /inventory/{sku}`, `on_hand` is `available + reserved + safety_stock`: sold units have left the node.
 
 Two invariants:
 
@@ -52,22 +52,23 @@ Under READ COMMITTED, a second writer waits on the row lock:
 
 Either way, only one writer gets the last unit. An update that touches 0 rows rolls back the whole transaction.
 
-Every bucket writer locks rows in sorted `(sku, node_id, shard)` order, so no deadlocks are possible. That covers reserve, release, sell, the sweeper (which aggregates per bucket first) and rebalance. Decrements run last in the transaction to keep hot-row locks short.
+Every writer follows one lock order: reservation rows first (ordered by id when waiting on several), then bucket rows sorted by `(sku, node_id, shard)`. With one global order there is no cycle, so no deadlock. That covers reserve, release, sell, refund, the sweeper (which sums per bucket first) and rebalance. Bucket order is sorted in the application only, because the database collation could order IDs differently. Decrements run as late as possible to keep hot-row locks short.
 
 I rejected two alternatives:
 
 - **A global lock** would serialize unrelated SKUs.
 - **SERIALIZABLE** turns contention into aborts.
 
-**Reserve.** Allocate on an unlocked snapshot, then run one transaction: key row → reservation → decrements → lines → DONE. Allow up to 3 attempts.
+**Reserve.** Allocate on an unlocked snapshot, then run one transaction: key row → reservation → decrements → lines → allocation decision → DONE. A lost race rolls back and retries on a fresh snapshot, 3 attempts in all; then a 409 is stored in its own transaction. So under extreme contention a cart can be refused while stock remains elsewhere.
 
-**Expiry.** The sweeper releases expired HELD rows using `FOR UPDATE SKIP LOCKED`. It never touches IN_CHECKOUT.
+**Expiry.** The sweeper releases up to 200 expired HELD rows per transaction, oldest first, using `FOR UPDATE SKIP LOCKED` (it never waits, so its order cannot deadlock). It never touches IN_CHECKOUT. If a bucket refuses a release, the batch rolls back and is redone one reservation per transaction. The bad one is logged as an error and stays HELD; the rest expire.
 
 ## 6. Idempotency
 
 - **Key.** `Idempotency-Key` is required; a missing key gets 400.
 - **Scope.** `(endpoint, key)`. Express checkout reserves under the endpoint `checkout:reserve`.
-- **Hash.** sha256 of canonical JSON, with sorted keys and lines sorted by sku. A different hash for the same key gets 422.
+- **Hash.** sha256 of canonical JSON: sorted keys, duplicate SKUs merged, lines sorted by sku, lat/lon to 6 dp. A different hash for the same key gets 422.
+- **Replay.** A finished key is answered from its stored row before any allocation work. The insert of the key row remains the real guard.
 - **Reservations.** A duplicate blocks on the key row, then reads the stored response. 409s are stored too.
 - **Checkout.** A duplicate polls for up to 10 s. If the original is still running, it gets 202 with the same order_id.
 - **Second checkout on one reservation.** A new key for a reservation already in checkout gets 409 RESERVATION_IN_CHECKOUT with that order_id.
@@ -87,7 +88,7 @@ UPDATE sagas SET step = $new, lease_until = now() + $lease
 WHERE order_id = $1 AND step = $expected AND owner = $me;
 ```
 
-The same transaction applies the stock effects and updates `orders.status` and `saga_log`. On a terminal step it also stores the idempotency response. If the update touches 0 rows, this replica has lost ownership and stops. `(step, owner)` is the fencing token, and the heartbeat is guarded the same way.
+`first_psp_attempt_at` is set once and never reset. The same transaction applies the stock effects and updates `orders.status` and `saga_log`. On a terminal step it also stores the idempotency response. If the update touches 0 rows, this replica has lost ownership and stops. `(step, owner)` is the fencing token, and the heartbeat is guarded the same way.
 
 | Step | Action | Next |
 |---|---|---|
@@ -114,7 +115,7 @@ The same transaction applies the stock effects and updates `orders.status` and `
 | PENDING | PARK |
 | NOT_FOUND | charge again with the **same** key |
 
-Releasing on NOT_FOUND would be wrong. NOT_FOUND means "not recorded yet", and the original charge may still be in flight. If it landed after a release, it would bill a customer whose units were resold. A same-key charge merges with the original and gets a definite answer. If there is still no answer 120 s after the first PSP attempt (`UNKNOWN_MAX_AGE_S`), the saga goes to MANUAL_REVIEW.
+Releasing on NOT_FOUND would be wrong. NOT_FOUND means "not recorded yet", and the original charge may still be in flight. If it landed after a release, it would bill a customer whose units were resold. A same-key charge merges with the original and gets a definite answer. If the payment is still pending or the PSP is unreachable 120 s after the first attempt (`UNKNOWN_MAX_AGE_S`), the saga goes to MANUAL_REVIEW. A definite answer is always applied, however late.
 
 ## 9. Crash recovery
 
@@ -152,6 +153,7 @@ The budget is 50,000 expansions or 25 ms. Greedy always runs, and whichever resu
 | `after_payment_pending`, `after_psp_response` | `resolve_payment` runs. NOT_FOUND gets a same-key charge. |
 | `in_sell_tx`; transient DB error after PAID | Rollback. The saga stays PAID and recovery retries. No refund. |
 | `after_refunding`, `after_refund_response` | Refund again (idempotent), then a guarded release. |
+| Corrupt stock row during expiry | Only that reservation stays HELD; the invariant checker reports it. 200 or more such rows would fill the batch and stall expiry. |
 | Sweeper vs checkout | The row lock orders them. Whichever goes second finds the reservation no longer HELD. |
 | Slow replica | Its next guarded write touches 0 rows, so it stops. |
 | PSP down | PARK with 1–10 s backoff, then MANUAL_REVIEW after 120 s. |

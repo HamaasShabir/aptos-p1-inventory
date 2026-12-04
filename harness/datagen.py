@@ -13,9 +13,11 @@ CITY_LAT, CITY_LON = 12.9716, 77.5946  # Bengaluru
 SHIP_TO = (CITY_LAT, CITY_LON)         # ship-to point of the worked examples
 EARTH_RADIUS_KM = 6371.0088
 
+# TRUNCATE locks tables left to right. idempotency_keys and reservations come first because
+# they are the first tables a reserve or a sweep touches, so seeding cannot deadlock them.
 DATA_TABLES = (
-    "nodes, skus, stock_meta, stock_buckets, reservations, reservation_lines, orders, "
-    "sagas, saga_log, shipments, shipment_lines, allocation_decisions, idempotency_keys"
+    "idempotency_keys, reservations, reservation_lines, stock_buckets, stock_meta, nodes, skus, "
+    "orders, sagas, saga_log, shipments, shipment_lines, allocation_decisions"
 )
 
 # Each builder returns (nodes, skus, stock):
@@ -89,9 +91,8 @@ def hot_sku(rng: random.Random):
 SCENARIOS = {"flash": flash, "worked-examples": worked_examples, "hot-sku": hot_sku}
 
 
-async def seed_db(db_url: str, scenario: str, seed: int = DEFAULT_SEED) -> None:
-    """Wipe all data and load one scenario, in a single transaction."""
-    nodes, skus, stock = SCENARIOS[scenario](random.Random(seed))
+async def load_stock(db_url: str, nodes: list, skus: list, stock: list) -> None:
+    """Wipe all data and insert this stock, in a single transaction."""
     conn = await asyncpg.connect(db_url)
     try:
         async with conn.transaction():
@@ -113,6 +114,11 @@ async def seed_db(db_url: str, scenario: str, seed: int = DEFAULT_SEED) -> None:
     finally:
         await conn.close()
 
+
+async def seed_db(db_url: str, scenario: str, seed: int = DEFAULT_SEED) -> None:
+    """Wipe all data and load one scenario."""
+    nodes, skus, stock = SCENARIOS[scenario](random.Random(seed))
+    await load_stock(db_url, nodes, skus, stock)
     total = sum(sellable for *_, sellable in stock)
     print(
         f"seeded {scenario} (seed={seed}): {len(nodes)} nodes, {len(skus)} skus, "

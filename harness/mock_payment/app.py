@@ -82,7 +82,7 @@ def describe(key: str) -> dict:
     return {
         "key": key,
         "status": status,
-        "amount_minor": entry["amount_minor"] if status != "NOT_FOUND" else None,
+        "amount": entry["amount_minor"] if status != "NOT_FOUND" else None,
         "refunded": key in refunds,
     }
 
