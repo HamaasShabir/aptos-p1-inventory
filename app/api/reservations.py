@@ -54,3 +54,11 @@ async def get_reservation(request: Request, reservation_id: uuid.UUID):
     if body is None:
         return respond(404, {"code": "NOT_FOUND"})
     return respond(200, body)
+
+
+@router.get("/reservations/{reservation_id}/allocation")
+async def get_reservation_allocation(request: Request, reservation_id: uuid.UUID):
+    body = await reservations.get_allocation(request.app.state.pool, reservation_id)
+    if body is None:
+        return respond(404, {"code": "NOT_FOUND"})
+    return respond(200, body)

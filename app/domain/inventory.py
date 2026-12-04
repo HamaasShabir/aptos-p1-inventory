@@ -26,12 +26,16 @@ SELL_SQL = """
     WHERE sku = $1 AND node_id = $2 AND shard = $3 AND reserved >= $4
 """
 
+# Every (sku, node) that stocks a cart SKU, even with 0 sellable: the allocation
+# explanation needs those nodes and their safety stock to say why they were not used.
 SNAPSHOT_SQL = """
-    SELECT b.sku, b.node_id, n.lat, n.lon, SUM(b.available)::int AS sellable
-    FROM stock_buckets b JOIN nodes n ON n.id = b.node_id
-    WHERE b.sku = ANY($1::text[])
-    GROUP BY b.sku, b.node_id, n.lat, n.lon
-    HAVING SUM(b.available) > 0
+    SELECT m.sku, m.node_id, n.lat, n.lon, m.safety_stock,
+           COALESCE(SUM(b.available), 0)::int AS sellable
+    FROM stock_meta m
+    JOIN nodes n ON n.id = m.node_id
+    LEFT JOIN stock_buckets b ON b.sku = m.sku AND b.node_id = m.node_id
+    WHERE m.sku = ANY($1::text[])
+    GROUP BY m.sku, m.node_id, n.lat, n.lon, m.safety_stock
 """
 
 SKU_STOCK_SQL = """
@@ -87,14 +91,17 @@ async def sell_buckets(conn: asyncpg.Connection, picks: list[BucketPick]) -> boo
     return await _move(conn, SELL_SQL, picks) is None
 
 
-async def read_snapshot(pool: asyncpg.Pool, skus: list[str]) -> tuple[dict, dict]:
-    """Unlocked, advisory view: ({node: {sku: sellable}}, {node: (lat, lon)})."""
+async def read_snapshot(pool: asyncpg.Pool, skus: list[str]) -> tuple[dict, dict, dict]:
+    """One unlocked, advisory query:
+    ({node: {sku: sellable}}, {node: (lat, lon)}, {node: {sku: safety_stock}})."""
     snapshot: dict[str, dict[str, int]] = {}
     coords: dict[str, tuple[float, float]] = {}
+    safety: dict[str, dict[str, int]] = {}
     for row in await pool.fetch(SNAPSHOT_SQL, skus):
         snapshot.setdefault(row["node_id"], {})[row["sku"]] = row["sellable"]
+        safety.setdefault(row["node_id"], {})[row["sku"]] = row["safety_stock"]
         coords[row["node_id"]] = (row["lat"], row["lon"])
-    return snapshot, coords
+    return snapshot, coords, safety
 
 
 async def read_sku_stock(pool: asyncpg.Pool, sku: str) -> list[dict]:

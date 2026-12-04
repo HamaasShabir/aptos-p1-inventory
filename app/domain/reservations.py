@@ -1,5 +1,6 @@
 """Reservation creation and reads."""
 import asyncio
+import json
 import random
 import uuid
 from collections.abc import Iterable
@@ -45,8 +46,11 @@ async def create(
     for attempt in range(MAX_ATTEMPTS):
         if attempt > 0:
             await asyncio.sleep(random.uniform(*JITTER_S))
-        snapshot, coords = await inventory.read_snapshot(pool, list(lines))
-        allocation = allocator.allocate(list(lines.items()), snapshot, coords, ship_to)
+        snapshot, coords, safety = await inventory.read_snapshot(pool, list(lines))
+        allocation = allocator.allocate(
+            list(lines.items()), snapshot, coords, ship_to, safety=safety,
+            max_expansions=config.ALLOC_MAX_EXPANSIONS, budget_ms=config.ALLOC_BUDGET_MS,
+        )
         if allocation.unfilled_sku is not None:
             short_sku = allocation.unfilled_sku
             break
@@ -133,3 +137,16 @@ async def get(pool: asyncpg.Pool, reservation_id: uuid.UUID) -> dict | None:
         "expires_at": head["expires_at"].isoformat(),
         "lines": [dict(line) for line in lines],
     }
+
+
+ALLOCATION_SQL = """
+    SELECT chosen, rejected, greedy, search FROM allocation_decisions WHERE reservation_id = $1
+"""
+
+
+async def get_allocation(pool: asyncpg.Pool, reservation_id: uuid.UUID) -> dict | None:
+    """The allocator's explanation, stored in the same tx that took the stock."""
+    row = await pool.fetchrow(ALLOCATION_SQL, reservation_id)
+    if row is None:
+        return None
+    return {"reservation_id": str(reservation_id)} | {name: json.loads(row[name]) for name in row.keys()}

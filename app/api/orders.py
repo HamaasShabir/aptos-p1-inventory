@@ -5,6 +5,7 @@ import uuid
 from fastapi import APIRouter, Request
 
 from app.api.reservations import respond
+from app.domain import reservations
 
 router = APIRouter()
 
@@ -61,6 +62,16 @@ async def get_order(request: Request, order_id: uuid.UUID):
             for row in log
         ],
     })
+
+
+@router.get("/orders/{order_id}/allocation")
+async def get_order_allocation(request: Request, order_id: uuid.UUID):
+    pool = request.app.state.pool
+    reservation_id = await pool.fetchval("SELECT reservation_id FROM orders WHERE id = $1", order_id)
+    body = None if reservation_id is None else await reservations.get_allocation(pool, reservation_id)
+    if body is None:
+        return respond(404, {"code": "NOT_FOUND"})
+    return respond(200, {"order_id": str(order_id)} | body)
 
 
 def _iso(value):

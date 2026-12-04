@@ -13,7 +13,7 @@ SHORT_TTL_ENV := $(TEST_ENV) RESERVATION_TTL_S=$(TEST_TTL_S)
 
 # All paths are relative and quoted: the folder name contains spaces and "&".
 
-.PHONY: up down reset seed check test test-main test-expiry stress logs psql
+.PHONY: up down reset seed check alloc-bench test test-main test-expiry stress logs psql
 
 up:
 	$(COMPOSE_UP)
@@ -30,6 +30,10 @@ seed: $(VENV)/.installed
 
 check: $(VENV)/.installed
 	"$(VENV)/bin/python" "harness/invariant_checker.py" --db-url "$(DB_URL)"
+
+# Reads the flash stock from the DB (make seed SCENARIO=flash first); writes harness/out/alloc_bench.md.
+alloc-bench: $(VENV)/.installed
+	"$(VENV)/bin/python" -m harness.alloc_bench --seed "$(SEED)" --db-url "$(DB_URL)"
 
 # Two passes: most tests need reservations that stay put; expiry tests need a short TTL.
 test: test-main

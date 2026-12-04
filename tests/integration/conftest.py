@@ -1,8 +1,11 @@
 """Every integration test starts with an empty PSP and must leave all invariants intact."""
+import time
+
+import httpx
 import pytest
 
 from harness import datagen, invariant_checker
-from tests.conftest import DB_URL
+from tests.conftest import BASE_URL, DB_URL
 from tests.helpers import PAYMENT_URL
 
 
@@ -25,3 +28,20 @@ def psp_default():
         await datagen.reset_payment_mock(PAYMENT_URL, outcome)
 
     return _set
+
+
+@pytest.fixture(scope="session", autouse=True)
+def nginx_reaches_both_replicas():
+    """After compose recreates the replicas, nginx needs up to its DNS `valid` time
+    (5 s) to find their new addresses. Wait for that instead of restarting nginx."""
+    seen = set()
+    with httpx.Client(base_url=BASE_URL, timeout=2) as client:
+        for _ in range(150):
+            try:
+                seen.add(client.get("/health").headers.get("X-Replica"))
+            except httpx.HTTPError:
+                pass
+            if {"app1", "app2"} <= seen:
+                return
+            time.sleep(0.2)
+    raise RuntimeError(f"nginx reached only {seen} within 30 s")

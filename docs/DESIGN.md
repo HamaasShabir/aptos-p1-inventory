@@ -129,20 +129,32 @@ Execution is at-least-once, and every effect is idempotent: deduped by the clien
 
 ## 10. Allocation
 
-Greedy (nearest node per line) splits the brief's order across W1 and S7, but W2 holds all three lines. Every solution is compared on the key `(shipments, total_metres, sorted node ids)`. Integer metres make ties exact.
+Greedy (for each line, the nearest node that holds the full quantity) splits the brief's order across W1 and S7, but W2 holds all three lines. A plan is a set of nodes, and every plan is compared on the key `(shipments, total_metres, sorted node ids)`. Integer metres make ties exact, and the ids make the best plan unique.
 
-1. **Split pre-pass.** If no single node can fill a line, split it across the nearest nodes.
-2. **Coverage.** Drop nodes that can't fill any line in full.
-3. **Dominance.** Drop node A if node B fills a superset of A's lines and `(B.dist, B.id) < (A.dist, A.id)`. Tied nodes never remove each other.
-4. **Search.** Iterative deepening on k = 1, 2, …. The DFS picks the most constrained line first (MRV), tries the nearest node first, and prunes on k or distance.
+1. **Split pre-pass.** A line no single node can fill is filled nearest-first. Those nodes are in every plan, so any other line they hold in full rides along at no cost.
+2. **Candidates.** Nodes that fill at least one remaining line in full.
+3. **Dominance.** Drop node A if node B fills a superset of A's lines and `(B.dist, B.id) < (A.dist, A.id)`. Swapping A for B always gives a strictly better plan, so the best plan never contains A. Of two identical nodes, the smaller id stays.
+4. **Search.** Iterative deepening on k = 1, 2, …. The DFS branches on the line with the fewest candidates, nearest node first. A plan containing an earlier sibling has already been searched, so that sibling is skipped. It prunes when a branch would need more than k nodes, or when it is strictly farther than the best plan at this level (equal distance is still compared on ids).
 
-The budget is 50,000 expansions or 25 ms. Greedy always runs, and whichever result is lower on the key wins, so the result is never worse than greedy. The result is optimal when `bound_hit = false` and no line was split.
+Greedy's plan seeds the distance bound at its own level, but only as a bound. A level counts as solved when the DFS reaches any complete cover, even one that only equals greedy. The first level searched to the end with a cover has the fewest shipments; `k_optimal` is reported only then.
+
+The budget is 50,000 expansions or 25 ms from the start of the call. When it runs out, the better of the best plan found and greedy wins, so the result is never worse than greedy. The result is optimal when `bound_hit = false` and no line was split. With a split line, it is optimal given the pre-pass nodes.
 
 ## 11. Hot-SKU sharding and explanation API
 
 `shard_count > 1` splits a SKU's stock across several rows. Reserve tries single shards starting from a random one, then falls back to taking across shards in sorted order. Release and sell use the shard recorded at reserve time. Rebalance moves only `available`. The benchmark reports throughput and p95 for 1 shard vs 8.
 
-`GET /{reservations|orders}/{id}/allocation` returns the chosen and rejected nodes with reasons, the greedy result and the search stats.
+`GET /{reservations|orders}/{id}/allocation` returns the explanation stored in `allocation_decisions` by the reserve transaction: the chosen nodes with their lines, the greedy plan, and the search stats (`k_optimal`, `expansions`, `elapsed_ms`, `bound_hit`, `split_lines`). The snapshot query returns every node that stocks a cart SKU, including ones with 0 sellable, together with its safety stock. Every node that does not ship gets one reason, checked in this order:
+
+| Reason | Meaning |
+|---|---|
+| `safety_stock_protected` | Fills no line in full, but would if its safety stock were sellable. |
+| `insufficient_sellable` | Fills no line in full. |
+| `dominated` | A nearer node (`by`) fills every line it does. |
+| `longer_distance` | It could take over all the lines of one chosen node (`instead_of`) one-for-one, keeping the shipment count; the search found that plan no better (proven only when `bound_hit = false`). |
+| `more_shipments` | Swapping it one-for-one for any chosen node leaves lines uncovered. |
+
+The last two are claims about swapping one node for another, not about every possible plan. They cost no second search.
 
 ## 12. Failure modes
 
