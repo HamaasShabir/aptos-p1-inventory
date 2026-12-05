@@ -1,0 +1,41 @@
+flowchart LR
+    client["Client or load harness<br/>Idempotency-Key on every POST"]
+    hosttests["pytest on the host (make test)<br/>uses 127.0.0.1 ports, recreates replicas"]
+
+    subgraph stack["docker compose project aptos-p1"]
+        nginx["nginx 1.27.5, :8080<br/>round robin over app1, app2<br/>re-resolves names every 5 s<br/>retries only on connect error or timeout<br/>adds X-Upstream"]
+
+        subgraph replica1["app1: FastAPI, 1 uvicorn worker"]
+            api1["HTTP API<br/>reserve, checkout + saga"]
+            sweep1["expiry sweeper, every 1 s"]
+            rec1["saga recovery, every 1 s"]
+        end
+
+        subgraph replica2["app2: same image"]
+            api2["HTTP API<br/>reserve, checkout + saga"]
+            sweep2["expiry sweeper, every 1 s"]
+            rec2["saga recovery, every 1 s"]
+        end
+
+        migrate["migrate: one-shot<br/>python -m app.db"]
+        pg[("Postgres 16<br/>stock_buckets, reservations,<br/>orders, sagas, saga_log,<br/>idempotency_keys,<br/>allocation_decisions")]
+        psp["mock_payment, :9000<br/>charge, lookup, refund<br/>idempotent by order_id"]
+        harnessbox["harness: one-off container<br/>(profile harness)<br/>seed, load, chaos, checks"]
+    end
+
+    client --> nginx
+    nginx --> api1
+    nginx --> api2
+
+    api1 & sweep1 & rec1 --> pg
+    api2 & sweep2 & rec2 --> pg
+    api1 & rec1 -->|"order_id as key, 2 s budget,<br/>no DB connection held"| psp
+    api2 & rec2 --> psp
+
+    migrate -->|"applies migrations, exits<br/>before the replicas start"| pg
+    harnessbox --> nginx
+    harnessbox --> pg
+    harnessbox -->|"reset, list charges"| psp
+    hosttests --> nginx
+    hosttests --> pg
+    hosttests --> psp

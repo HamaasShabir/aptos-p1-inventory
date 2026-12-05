@@ -1,0 +1,58 @@
+stateDiagram-v2
+    direction TB
+
+    [*] --> RESERVED : Tx A
+    RESERVED --> PAYMENT_PENDING : persisted before the charge
+
+    PAYMENT_PENDING --> PAID : CHARGED
+    PAYMENT_PENDING --> PAYMENT_DECLINED : DECLINED, release stock
+    PAYMENT_PENDING --> PAYMENT_UNKNOWN : no definite answer, then PARK
+    PAYMENT_PENDING --> MANUAL_REVIEW : too old, or release refused
+
+    PAYMENT_UNKNOWN --> PAYMENT_UNKNOWN : PARK again
+    PAYMENT_UNKNOWN --> PAID : CHARGED
+    PAYMENT_UNKNOWN --> PAYMENT_DECLINED : DECLINED, release stock
+    PAYMENT_UNKNOWN --> MANUAL_REVIEW : too old, or release refused
+
+    PAID --> CONFIRMED : sell and ship, one tx
+    PAID --> REFUNDING : sell refused
+
+    REFUNDING --> REFUNDING : refund failed, PARK
+    REFUNDING --> FAILED_REFUNDED : refunded, release stock
+    REFUNDING --> MANUAL_REVIEW : release refused
+
+    CONFIRMED --> [*]
+    PAYMENT_DECLINED --> [*]
+    FAILED_REFUNDED --> [*]
+    MANUAL_REVIEW --> [*]
+
+    note right of RESERVED
+        Tx A: reservation HELD to IN_CHECKOUT,
+        insert order and saga (new owner token,
+        lease 15 s), checkout key gets the order_id
+    end note
+
+    note right of PAYMENT_PENDING
+        Charge with key = order_id.
+        Resumed after a crash: GET /charges/order_id,
+        NOT_FOUND means re-charge with the same key.
+        CHARGED may come from charge, lookup or re-charge.
+    end note
+
+    note left of PAYMENT_UNKNOWN
+        PARK: owner NULL, lease_until = now() +
+        seconds since the first charge, clamped to 1..10.
+        Stock stays reserved. The sweeper skips IN_CHECKOUT.
+        too old: still unresolved and more than
+        UNKNOWN_MAX_AGE_S (120 s) since the first charge.
+    end note
+
+    note right of MANUAL_REVIEW
+        Terminal, stock stays held, checkout answers 202.
+        Also reached when a bucket refuses a release.
+    end note
+
+    note left of REFUNDING
+        Release stock only if the reservation is
+        still IN_CHECKOUT. Refunds retry with no limit.
+    end note
