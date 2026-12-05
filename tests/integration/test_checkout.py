@@ -7,7 +7,7 @@ from collections import Counter
 
 from harness.invariant_checker import fetch_charges
 from tests.helpers import (
-    PAYMENT_URL, bucket, cart, checkout, details, events, log_lines, order_status, psp_charge, reserve,
+    PAYMENT_URL, bucket, cart, checkout, details, events, gather_capped, log_lines, order_status, psp_charge, reserve,
     skus, status_of, transitions, wait_settled, warehouses,
 )
 
@@ -316,7 +316,7 @@ async def test_300_concurrent_express_checkouts_with_random_psp_outcomes(client,
         for i in range(300)
     ]
 
-    responses = await asyncio.gather(*(checkout(client, key, body) for key, body in requests))
+    responses = await gather_capped(checkout(client, key, body) for key, body in requests)
     codes = Counter(r.status_code for r in responses)
     print(f"300 express checkouts: {dict(codes)}")
     assert set(codes) <= {201, 202, 402, 409}
@@ -328,7 +328,7 @@ async def test_300_concurrent_express_checkouts_with_random_psp_outcomes(client,
     assert await pool.fetchval("SELECT SUM(reserved) FROM stock_buckets") == 0
     # Every key replays its order's final answer; no new orders appear.
     orders_before = sum(statuses.values())
-    replays = await asyncio.gather(*(checkout(client, key, body) for key, body in requests))
+    replays = await gather_capped(checkout(client, key, body) for key, body in requests)
     for first, again in zip(responses, replays):
         if first.status_code != 202:
             assert (again.status_code, again.content) == (first.status_code, first.content)

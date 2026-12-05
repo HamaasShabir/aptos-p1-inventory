@@ -79,10 +79,13 @@ require-venv:
 		exit 1; }
 
 # Two passes: most tests need reservations that stay put; expiry tests need a short TTL.
+# test and stress start from a fresh stack (down -v): requests or sagas left over from a
+# harness run or an earlier session can never leak into the tests.
 test: test-main
 	$(MAKE) test-expiry
 
 test-main: require-venv
+	docker compose down -v
 	$(TEST_ENV) $(COMPOSE_UP)
 	$(PYTEST) -m "not expiry"
 
@@ -95,6 +98,7 @@ test-expiry: require-venv
 # Runs the race, contention and sweeper tests (marker "stress") STRESS_RUNS times in a
 # row on each stack, then prints how many runs passed.
 stress: require-venv
+	docker compose down -v
 	trap '$(TEST_ENV) $(COMPOSE_UP)' EXIT; trap 'exit 130' INT TERM; \
 	$(TEST_ENV) $(COMPOSE_UP) || exit 1; \
 	main=0; \

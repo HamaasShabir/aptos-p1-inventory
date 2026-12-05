@@ -14,6 +14,26 @@ ROOT = Path(__file__).resolve().parent.parent
 SHIP_TO = datagen.SHIP_TO
 
 
+# The most requests the host-side tests keep open at once. Docker Desktop's port
+# forwarding drops connections (httpx.ConnectError) under a bigger burst from the host.
+HOST_CONCURRENCY = 50
+
+
+async def gather_capped(calls) -> list:
+    """Await these coroutines, at most HOST_CONCURRENCY at a time. Results in order.
+
+    The point of these tests is the concurrency inside the stack (two replicas, one
+    Postgres), not how many sockets the host can open; 50 at once is plenty for that.
+    """
+    slots = asyncio.Semaphore(HOST_CONCURRENCY)
+
+    async def one(call):
+        async with slots:
+            return await call
+
+    return await asyncio.gather(*(one(call) for call in calls))
+
+
 def warehouses(count: int) -> list:
     """N1, N2, ... at 1 km, 2 km, ... from SHIP_TO."""
     return [(f"N{i}", "WAREHOUSE", *datagen.north_of_ship_to(i)) for i in range(1, count + 1)]

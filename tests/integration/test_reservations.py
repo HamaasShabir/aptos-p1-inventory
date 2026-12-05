@@ -9,7 +9,7 @@ import pytest
 from harness import datagen
 from tests.conftest import DB_URL
 from tests.helpers import (
-    SHIP_TO, bucket, reserve, skus, wait_until_blocked_by, warehouses,
+    SHIP_TO, bucket, gather_capped, reserve, skus, wait_until_blocked_by, warehouses,
 )
 
 S7 = datagen.north_of_ship_to(-5)
@@ -33,9 +33,7 @@ async def test_last_unit_has_exactly_one_winner(client, pool, load):
 async def test_many_concurrent_reserves_never_oversell(client, pool, load):
     await load(warehouses(5), skus("A"), [("A", f"N{i}", 0, 8) for i in range(1, 6)])
 
-    responses = await asyncio.gather(
-        *(reserve(client, str(uuid.uuid4()), [("A", 1)]) for _ in range(300))
-    )
+    responses = await gather_capped(reserve(client, str(uuid.uuid4()), [("A", 1)]) for _ in range(300))
 
     codes = Counter(r.status_code for r in responses)
     assert set(codes) <= {201, 409}

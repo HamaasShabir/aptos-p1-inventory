@@ -104,9 +104,28 @@ def split_evenly(units: int, shards: int) -> list[int]:
     return [units // shards + (1 if shard < units % shards else 0) for shard in range(shards)]
 
 
+TRUNCATE_ATTEMPTS = 5
+
+
 async def load_stock(db_url: str, nodes: list, skus: list, stock: list, shards: int = 1) -> None:
     """Wipe all data and insert this stock, in a single transaction.
-    Every (sku, node) gets `shards` bucket rows sharing its sellable stock."""
+    Every (sku, node) gets `shards` bucket rows sharing its sellable stock.
+
+    A request still running from an earlier test can deadlock with the TRUNCATE's table
+    locks. Postgres then rolls this transaction back whole, so it is simply run again
+    (up to TRUNCATE_ATTEMPTS times, with a short backoff).
+    """
+    for attempt in range(1, TRUNCATE_ATTEMPTS + 1):
+        try:
+            await _load_stock_once(db_url, nodes, skus, stock, shards)
+            return
+        except asyncpg.DeadlockDetectedError:
+            if attempt == TRUNCATE_ATTEMPTS:
+                raise
+            await asyncio.sleep(0.1 * attempt)
+
+
+async def _load_stock_once(db_url: str, nodes: list, skus: list, stock: list, shards: int) -> None:
     conn = await asyncpg.connect(db_url)
     try:
         async with conn.transaction():

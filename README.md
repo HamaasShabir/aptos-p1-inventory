@@ -376,10 +376,12 @@ stateDiagram-v2
 
 ```sh
 make venv     # .venv from requirements-dev.txt (or: make venv PYTHON=/path/to/python3.12); under 1 min
-make test     # restarts the stack with TEST_MODE=1, runs 78 tests, then 3 expiry tests with a 3 s TTL; ~6 min
+make test     # deletes the database (down -v), starts the stack with TEST_MODE=1, runs 78 tests, then 3 expiry tests with a 3 s TTL; ~6 min
 make stress   # the 12 tests marked "stress", 10 runs each, prints the pass count; ~7 min
 make up       # afterwards: back to a stack without the test switches (then wait for nginx, see Quickstart)
 ```
+
+Run `make test` as its own target: it resets the stack first (`docker compose down -v`), so nothing left from an earlier run (the harness, a manual session) can affect it. `make stress` does the same.
 
 There are 81 tests. Integration tests run against the real stack. Most go through nginx to both replicas; the three lock-semantics tests open their own Postgres sessions. Last result: `make test` 78 + 3 passed, `make stress` 10/10 and 10/10.
 

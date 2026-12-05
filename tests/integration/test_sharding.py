@@ -8,7 +8,7 @@ from collections import Counter
 
 import pytest
 
-from tests.helpers import checkout, reserve, skus, status_of, warehouses
+from tests.helpers import checkout, gather_capped, reserve, skus, status_of, warehouses
 
 
 async def shards(pool, sku="A", node="N1") -> dict[int, tuple[int, int, int]]:
@@ -54,7 +54,7 @@ async def test_500_concurrent_reserves_on_8_shards_keep_every_invariant(client, 
     rng = random.Random(3)
     qtys = [rng.choice((1, 1, 1, 2)) for _ in range(500)]
 
-    responses = await asyncio.gather(*(reserve(client, str(uuid.uuid4()), [("A", q)]) for q in qtys))
+    responses = await gather_capped(reserve(client, str(uuid.uuid4()), [("A", q)]) for q in qtys)
 
     codes = Counter(r.status_code for r in responses)
     assert set(codes) <= {201, 409}, codes
