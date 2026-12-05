@@ -53,7 +53,11 @@ async def charge(order_id: uuid.UUID, amount_minor: int, force_outcome: str | No
 
 
 async def get_charge(order_id: uuid.UUID) -> str:
-    """CHARGED, DECLINED, PENDING, NOT_FOUND or UNREACHABLE."""
+    """CHARGED, DECLINED, NOT_CHARGED, PENDING, NOT_FOUND or UNREACHABLE.
+
+    NOT_CHARGED is definite: the attempt with this key settled and no money moved.
+    NOT_FOUND only means the PSP has no record of the key (yet).
+    """
     try:
         async with asyncio.timeout(config.PAYMENT_TIMEOUT_S):
             response = await _client.get(f"/charges/{order_id}")
@@ -61,7 +65,7 @@ async def get_charge(order_id: uuid.UUID) -> str:
     except Exception as error:
         log.warning("psp_lookup_failed", extra={"fields": {"order_id": str(order_id), "error": repr(error)}})
         return "UNREACHABLE"
-    if status in ("CHARGED", "DECLINED", "PENDING", "NOT_FOUND"):
+    if status in ("CHARGED", "DECLINED", "NOT_CHARGED", "PENDING", "NOT_FOUND"):
         return status
     return "UNREACHABLE"
 

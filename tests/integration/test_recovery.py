@@ -16,8 +16,12 @@ from tests.helpers import (
     skus, start_replicas, transitions, wait_settled, wait_until_nginx_reaches, warehouses,
 )
 
-CONFIRMED_PATH = ["RESERVED", "PAYMENT_PENDING", "PAID", "CONFIRMED"]
-REFUNDED_PATH = ["RESERVED", "PAYMENT_PENDING", "PAID", "REFUNDING", "FAILED_REFUNDED"]
+PATH_TO = {
+    "CONFIRMED": ["RESERVED", "PAYMENT_PENDING", "PAID", "CONFIRMED"],
+    "FAILED_REFUNDED": ["RESERVED", "PAYMENT_PENDING", "PAID", "REFUNDING", "FAILED_REFUNDED"],
+    "PAYMENT_FAILED": ["RESERVED", "PAYMENT_PENDING", "PAYMENT_FAILED"],
+}
+PSP_STATUS_OF = {"CONFIRMED": "CHARGED", "FAILED_REFUNDED": "CHARGED", "PAYMENT_FAILED": "NOT_CHARGED"}
 
 
 @pytest.fixture
@@ -36,21 +40,24 @@ async def replicas(client):
             await wait_until_nginx_reaches(client, service)
 
 
-# point, X-Force-Sell-Fail, expected final status, expected HTTP code
+# point, X-Force-Outcome, X-Force-Sell-Fail, expected final status, expected HTTP code
 CRASH_POINTS = [
-    ("after_tx_a", False, "CONFIRMED", 201),
-    ("after_payment_pending", False, "CONFIRMED", 201),
-    ("after_psp_response", False, "CONFIRMED", 201),
-    ("after_paid", False, "CONFIRMED", 201),
-    ("in_sell_tx", False, "CONFIRMED", 201),
-    ("after_refunding", True, "FAILED_REFUNDED", 409),
-    ("after_refund_response", True, "FAILED_REFUNDED", 409),
+    ("after_tx_a", "charge", False, "CONFIRMED", 201),
+    ("after_payment_pending", "charge", False, "CONFIRMED", 201),
+    ("after_psp_response", "charge", False, "CONFIRMED", 201),
+    # The charge timed out (unknown, not yet persisted) and the replica died. The PSP
+    # settles it as NOT_CHARGED, so the other replica releases the stock.
+    ("after_psp_response", "timeout_not_charged", False, "PAYMENT_FAILED", 402),
+    ("after_paid", "charge", False, "CONFIRMED", 201),
+    ("in_sell_tx", "charge", False, "CONFIRMED", 201),
+    ("after_refunding", "charge", True, "FAILED_REFUNDED", 409),
+    ("after_refund_response", "charge", True, "FAILED_REFUNDED", 409),
 ]
 
 
-@pytest.mark.parametrize("point, sell_fail, final, code", CRASH_POINTS)
+@pytest.mark.parametrize("point, outcome, sell_fail, final, code", CRASH_POINTS)
 async def test_the_other_replica_finishes_after_a_crash(
-    client, pool, load, psp_default, replicas, point, sell_fail, final, code
+    client, pool, load, psp_default, replicas, point, outcome, sell_fail, final, code
 ):
     await load(warehouses(1), skus("A"), [("A", "N1", 0, 100)])
     await psp_default("charge")  # recovery's charges, sent without X-Force-Outcome, succeed
@@ -58,20 +65,26 @@ async def test_the_other_replica_finishes_after_a_crash(
     await wait_until_nginx_reaches(client, "app1")
 
     # Round robin: send checkouts until one lands on app1 and kills it. nginx never
-    # re-sends a POST, so that one gets 502. The others are finished normally by app2.
+    # re-sends a POST, so that one gets 502. The others are finished normally by app2
+    # (a timed-out charge first answers 202).
     for _ in range(10):
+        # With 2 s POSTs, nginx's own healthcheck (every 2 s) can take app1's turn every
+        # time; a GET answered by app2 just before makes app1 next (nearly always).
+        for _ in range(4):
+            if (await client.get("/health")).headers.get("X-Replica") == "app2":
+                break
         key, body = str(uuid.uuid4()), cart([("A", 1)], cart_id=f"crash-{point}")
-        response = await checkout(client, key, body, "charge", sell_fail)
+        response = await checkout(client, key, body, outcome, sell_fail)
         if response.status_code == 502:
             break
-        assert response.status_code == code
+        assert response.status_code == (202 if outcome == "timeout_not_charged" else code)
     else:
         pytest.fail("no request reached app1")
 
     # The client retries with the same key, as after any 502; app2 answers.
     deadline = time.monotonic() + 60
     while True:
-        response = await checkout(client, key, body, "charge", sell_fail)
+        response = await checkout(client, key, body, outcome, sell_fail)
         if response.status_code != 202 or time.monotonic() > deadline:
             break
         await asyncio.sleep(1)
@@ -80,7 +93,7 @@ async def test_the_other_replica_finishes_after_a_crash(
     order_id = response.json()["order_id"]
     assert response.json()["status"] == final
     steps = [to for _, to, _ in await transitions(pool, order_id)]
-    assert steps == (REFUNDED_PATH if final == "FAILED_REFUNDED" else CONFIRMED_PATH)
+    assert steps == PATH_TO[final]
     saga = await pool.fetchrow("SELECT owner, attempts FROM sagas WHERE order_id = $1", order_id)
     assert (replica_of(saga["owner"]), saga["attempts"]) == ("app2", 1)  # one takeover, from the dead app1
     takeover = await pool.fetchval(
@@ -89,12 +102,63 @@ async def test_the_other_replica_finishes_after_a_crash(
     )
     assert replica_of(takeover) == "app1"
     charge = await psp_charge(order_id)
-    assert (charge["status"], charge["refunded"]) == ("CHARGED", final == "FAILED_REFUNDED")
+    assert (charge["status"], charge["refunded"]) == (PSP_STATUS_OF[final], final == "FAILED_REFUNDED")
     await wait_settled(pool)
     assert await pool.fetchval("SELECT SUM(reserved) FROM stock_buckets") == 0
     assert await pool.fetchval(
         "SELECT count(*) FROM reservations WHERE status IN ('HELD', 'IN_CHECKOUT')"
     ) == 0
+
+
+async def test_a_replica_killed_after_payment_unknown_leaves_the_failure_to_the_other(
+    client, pool, load, psp_default
+):
+    """The charge times out and the replica that persisted PAYMENT_UNKNOWN is killed (-9).
+    The PSP then settles the charge as NOT_CHARGED. The surviving replica must find that
+    out, release the stock exactly and end PAYMENT_FAILED, with no charge."""
+    await load(warehouses(1), skus("A"), [("A", "N1", 0, 10)])
+    await psp_default("charge")  # a re-charge would succeed, so this test would see one
+    reservation = (await reserve(client, str(uuid.uuid4()), [("A", 2)])).json()["reservation_id"]
+    key, body = str(uuid.uuid4()), {"reservation_id": reservation}
+
+    response = await checkout(client, key, body, "timeout_not_charged")
+    assert (response.status_code, response.json()["status"]) == (202, "PAYMENT_UNKNOWN")
+    order_id = response.json()["order_id"]
+    killed = response.headers["X-Replica"]
+    survivor = {"app1": "app2", "app2": "app1"}[killed]
+    try:
+        async with pool.acquire() as holder:
+            # Parked for ~2 s. Recovery's SKIP LOCKED skips a locked saga, so the doomed
+            # replica cannot wake it before it dies.
+            tx = holder.transaction()
+            await tx.start()
+            await holder.execute("SELECT 1 FROM sagas WHERE order_id = $1 FOR UPDATE", order_id)
+            assert await pool.fetchval("SELECT step FROM sagas WHERE order_id = $1", order_id) == "PAYMENT_UNKNOWN"
+            compose("kill", "-s", "KILL", killed)
+            await tx.rollback()
+
+        # The client retries with the same key; only the survivor can answer.
+        deadline = time.monotonic() + 60
+        while True:
+            response = await checkout(client, key, body)
+            if response.status_code not in (202, 502) or time.monotonic() > deadline:
+                break
+            await asyncio.sleep(1)
+    finally:
+        start_replicas(killed)
+        await wait_until_nginx_reaches(client, killed)
+
+    assert (response.status_code, response.json()) == (
+        402, {"code": "PAYMENT_FAILED", "order_id": order_id, "status": "PAYMENT_FAILED"}
+    )
+    moves = await transitions(pool, order_id)
+    assert [to for _, to, _ in moves] == ["RESERVED", "PAYMENT_PENDING", "PAYMENT_UNKNOWN", "PAYMENT_FAILED"]
+    assert [replica_of(actor) for _, _, actor in moves] == [killed, killed, killed, survivor]
+    assert await bucket(pool, "A", "N1") == (10, 0, 0)
+    assert await pool.fetchval("SELECT status FROM reservations WHERE id = $1", reservation) == "RELEASED"
+    assert await pool.fetchval("SELECT count(*) FROM shipments") == 0
+    charge = await psp_charge(order_id)
+    assert (charge["status"], charge["refunded"]) == ("NOT_CHARGED", False)
 
 
 async def _parked_orders(client, count: int) -> tuple[list[str], float]:

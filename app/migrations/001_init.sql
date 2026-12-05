@@ -3,7 +3,7 @@ CREATE DOMAIN saga_step AS text CHECK (VALUE IN (
     -- non-terminal
     'RESERVED', 'PAYMENT_PENDING', 'PAYMENT_UNKNOWN', 'PAID', 'REFUNDING',
     -- terminal
-    'CONFIRMED', 'PAYMENT_DECLINED', 'FAILED_REFUNDED', 'MANUAL_REVIEW'
+    'CONFIRMED', 'PAYMENT_DECLINED', 'PAYMENT_FAILED', 'FAILED_REFUNDED', 'MANUAL_REVIEW'
 ));
 
 CREATE TABLE nodes (
@@ -79,7 +79,7 @@ CREATE TABLE sagas (
     updated_at           timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX sagas_open_lease ON sagas (lease_until)
-    WHERE step NOT IN ('CONFIRMED', 'PAYMENT_DECLINED', 'FAILED_REFUNDED', 'MANUAL_REVIEW');
+    WHERE step NOT IN ('CONFIRMED', 'PAYMENT_DECLINED', 'PAYMENT_FAILED', 'FAILED_REFUNDED', 'MANUAL_REVIEW');
 
 CREATE TABLE saga_log (
     id        bigserial   PRIMARY KEY,

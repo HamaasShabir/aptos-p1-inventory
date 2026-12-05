@@ -9,12 +9,12 @@ From the last full proof run (`make harness`: 5,000 shoppers, concurrency 300, s
 
 | # | Definition of done | Result | Evidence |
 |---|---|---|---|
-| 1 | Stock invariant per (SKU, node) and per bucket | PASS | 8/8 checks; sold 758 + reserved 0 + available 442 = 1,200 units; all 159 abandoned holds EXPIRED |
-| 2 | Safety stock kept, no allocation without stock, PSP charges match orders | PASS | 6/6 checks; 341 orders, 291 CONFIRMED, 291 charges, 0 unmatched |
-| 3 | Replayed idempotency keys create nothing new | PASS | 584 checkout + 200 reservation keys replayed; 0 new orders; reservation answers identical byte for byte |
-| 4 | `kill -9` of one replica mid-run: everything settles within 6 min | PASS | quiet 302.2 s after the kill (limit 360 s); 18 sagas taken over, all final, slowest 15.2 s; MANUAL_REVIEW 0; 0 of 5,084 requests unanswered |
+| 1 | Stock invariant per (SKU, node) and per bucket | PASS | 8/8 checks; sold 720 + reserved 0 + available 480 = 1,200 units; all 166 abandoned holds EXPIRED |
+| 2 | Safety stock kept, no allocation without stock, PSP charges match orders | PASS | 7/7 checks; 330 orders: 277 CONFIRMED with 277 charges, 5 PAYMENT_FAILED with none; 0 unmatched |
+| 3 | Replayed idempotency keys create nothing new | PASS | 582 checkout + 200 reservation keys replayed; 0 new orders; reservation answers identical byte for byte |
+| 4 | `kill -9` of one replica mid-run: everything settles within 6 min | PASS | quiet 302.1 s after the kill (limit 360 s); 18 sagas taken over, all final, slowest 15.9 s; MANUAL_REVIEW 0; 0 of 5,082 requests unanswered |
 | 5 | Split-shipment rate strictly below greedy | PASS | random carts 87.6% → 1.6%; split-prone carts 86.8% → 0.0% |
-| 6 | Hot-SKU sharding gain; explanation API | PASS | 1 → 8 shards: +35% through nginx (629 → 851 reservations/s, p95 2,843 → 2,088 ms), +48% without HTTP; explanation returned for 100/100 sampled orders |
+| 6 | Hot-SKU sharding gain; explanation API | PASS | 1 → 8 shards: +33% through nginx (656 → 874 reservations/s, p95 2,688 → 2,034 ms), +55% without HTTP; explanation returned for 100/100 sampled orders |
 
 ## Requirements
 
@@ -76,7 +76,7 @@ It prints one PASS/FAIL row per item, exits non-zero on any FAIL and writes [har
 |---|---|---|
 | 1 | No oversell, no lost or double-counted unit | Per (SKU, node): available + reserved + sold = initial. Per bucket: reserved = lines of HELD/IN_CHECKOUT reservations, sold = lines of CONSUMED ones. These catch a double release or double sell that the sum alone would miss. Abandoned holds must all be EXPIRED. |
 | 2 | Money matches stock | Safety stock is never in a bucket, so online orders cannot touch it. Each reservation holds stock exactly where its allocation said. Every PSP charge maps to one CONFIRMED order or a refund, and every CONFIRMED order has exactly one charge for its amount. |
-| 3 | Retries are safe | Replays 584 checkout keys and 200 reservation keys. Zero new orders. A reservation key returns identical bytes. A checkout key returns the same order_id with the status code of the order's final state. |
+| 3 | Retries are safe | Replays 582 checkout keys and 200 reservation keys. Zero new orders. A reservation key returns identical bytes. A checkout key returns the same order_id with the status code of the order's final state. |
 | 4 | A dead replica's work is finished by the other one | Sagas the killed replica owned are taken over, and none ends in MANUAL_REVIEW. Every hold is released or sold, within 360 s of the kill. |
 | 5 | The allocator beats per-line greedy | Split-shipment rate on 500 random and 500 split-prone carts, against greedy (nearest node per line). |
 | 6 | Level 3 | Hot SKU, 1 vs 8 shards, 3 runs each, medians reported. The explanation API answers for sampled CONFIRMED orders and names the nodes that shipped. |
@@ -108,7 +108,7 @@ Every `POST` needs an `Idempotency-Key` header. A key is scoped to its endpoint.
 | POST | `/reservations` | `{cart_id, lines: [{sku, qty}] (1–30), ship_to: {lat, lon}}` | 201 `{reservation_id, expires_at, lines: [{sku, node_id, qty}]}`; 409 `OUT_OF_STOCK {sku}`; 422 `IDEMPOTENCY_KEY_REUSED`; 400 `IDEMPOTENCY_KEY_REQUIRED` |
 | GET | `/reservations/{id}` | | 200 status, lines, ship_to, expires_at; 404 |
 | GET | `/reservations/{id}/allocation` | | 200 explanation (below); 404 |
-| POST | `/checkout` | `{reservation_id}`, or express `{cart_id, lines, ship_to}` | 201 `CONFIRMED`; 202 still running, parked or `MANUAL_REVIEW`; 402 `PAYMENT_DECLINED`; 404 `RESERVATION_NOT_FOUND`; 409 `OUT_OF_STOCK`, `RESERVATION_EXPIRED`, `RESERVATION_IN_CHECKOUT {order_id}`, `FAILED_REFUNDED {order_id}`; 422 `IDEMPOTENCY_KEY_REUSED` or `INVALID_CHECKOUT`; 400 |
+| POST | `/checkout` | `{reservation_id}`, or express `{cart_id, lines, ship_to}` | 201 `CONFIRMED`; 202 still running, parked or `MANUAL_REVIEW`; 402 `PAYMENT_DECLINED` or `PAYMENT_FAILED {order_id}`; 404 `RESERVATION_NOT_FOUND`; 409 `OUT_OF_STOCK`, `RESERVATION_EXPIRED`, `RESERVATION_IN_CHECKOUT {order_id}`, `FAILED_REFUNDED {order_id}`; 422 `IDEMPOTENCY_KEY_REUSED` or `INVALID_CHECKOUT`; 400 |
 | GET | `/orders/{id}` | | 200 status, amount_minor, lines, shipments, saga state, saga_log; 404 |
 | GET | `/orders/{id}/allocation` | | 200 explanation; 404 |
 | GET | `/inventory/{sku}` | | 200 per node: on_hand, safety_stock, available_online, reserved, sold; 404 |
@@ -301,12 +301,14 @@ stateDiagram-v2
 
     PAYMENT_PENDING --> PAID : CHARGED
     PAYMENT_PENDING --> PAYMENT_DECLINED : DECLINED, release stock
+    PAYMENT_PENDING --> PAYMENT_FAILED : NOT_CHARGED, release stock
     PAYMENT_PENDING --> PAYMENT_UNKNOWN : no definite answer, then PARK
     PAYMENT_PENDING --> MANUAL_REVIEW : too old, or release refused
 
     PAYMENT_UNKNOWN --> PAYMENT_UNKNOWN : PARK again
     PAYMENT_UNKNOWN --> PAID : CHARGED
     PAYMENT_UNKNOWN --> PAYMENT_DECLINED : DECLINED, release stock
+    PAYMENT_UNKNOWN --> PAYMENT_FAILED : NOT_CHARGED, release stock
     PAYMENT_UNKNOWN --> MANUAL_REVIEW : too old, or release refused
 
     PAID --> CONFIRMED : sell and ship, one tx
@@ -318,6 +320,7 @@ stateDiagram-v2
 
     CONFIRMED --> [*]
     PAYMENT_DECLINED --> [*]
+    PAYMENT_FAILED --> [*]
     FAILED_REFUNDED --> [*]
     MANUAL_REVIEW --> [*]
 
@@ -330,7 +333,9 @@ stateDiagram-v2
     note right of PAYMENT_PENDING
         Charge with key = order_id.
         Resumed after a crash: GET /charges/order_id,
-        NOT_FOUND means re-charge with the same key.
+        NOT_FOUND (no record of the key) means
+        re-charge with the same key. NOT_CHARGED (the
+        attempt settled, no money moved) means release.
         CHARGED may come from charge, lookup or re-charge.
     end note
 
@@ -357,12 +362,13 @@ stateDiagram-v2
 - **PSP calls.** No DB connection or transaction is held during a PSP call. The lease is renewed just before each call, so it outlives the call by more than 5 s.
 - **Recovery.** Every replica claims, once a second, up to 50 non-terminal sagas whose lease has run out. Those are sagas whose owner died, or parked ones. It resumes them from the stored step. A takeover from a live-looking owner adds a saga_log row with `from = to` and `{"event": "takeover"}`.
 - **Exactly-once effects.** Each layer dedups its own effect: the client's `Idempotency-Key`, the guarded transitions in the database, and the PSP charge and refund keyed by `order_id`. A step can run twice, but its effect happens once. A terminal transition stores the checkout's final answer in the same transaction, so a key is never left IN_PROGRESS.
-- **Unknown payment.** An unknown payment never releases stock. Only a definite DECLINED does, and a definite answer is applied however late it arrives.
+- **Unknown payment.** When the charge times out, the provider may or may not have charged the card. The saga sets PAYMENT_UNKNOWN, keeps the stock reserved and confirms nothing, then reconciles with `GET /charges/{order_id}`. CHARGED continues to PAID and allocation. NOT_CHARGED (the attempt settled and no money moved) releases the stock and ends PAYMENT_FAILED. PENDING parks and asks again. NOT_FOUND means the provider has no record of the key, which is not the same as not charged: the request may never have arrived, or may still be landing. So the saga re-charges with the same key, which joins an in-flight original or makes the only charge, and applies that definite answer. Only DECLINED and NOT_CHARGED release stock, and a definite answer is applied however late it arrives.
 
 | Saga step | Checkout answer |
 |---|---|
 | CONFIRMED | 201 `{order_id, status}` |
 | PAYMENT_DECLINED | 402 `{order_id, status}` |
+| PAYMENT_FAILED | 402 `{code: "PAYMENT_FAILED", order_id, status}` |
 | FAILED_REFUNDED | 409 `{code: "FAILED_REFUNDED", order_id, status}` |
 | RESERVED, PAYMENT_PENDING, PAYMENT_UNKNOWN, PAID, REFUNDING (running or parked), MANUAL_REVIEW | 202 `{order_id, status}` |
 
@@ -370,18 +376,18 @@ stateDiagram-v2
 
 ```sh
 make venv     # .venv from requirements-dev.txt (or: make venv PYTHON=/path/to/python3.12); under 1 min
-make test     # restarts the stack with TEST_MODE=1, runs 76 tests, then 3 expiry tests with a 3 s TTL; ~6 min
+make test     # restarts the stack with TEST_MODE=1, runs 78 tests, then 3 expiry tests with a 3 s TTL; ~6 min
 make stress   # the 12 tests marked "stress", 10 runs each, prints the pass count; ~7 min
 make up       # afterwards: back to a stack without the test switches (then wait for nginx, see Quickstart)
 ```
 
-There are 79 tests. Integration tests run against the real stack. Most go through nginx to both replicas; the three lock-semantics tests open their own Postgres sessions. Last result: `make test` 76 + 3 passed, `make stress` 10/10 and 10/10.
+There are 81 tests. Integration tests run against the real stack. Most go through nginx to both replicas; the three lock-semantics tests open their own Postgres sessions. Last result: `make test` 78 + 3 passed, `make stress` 10/10 and 10/10.
 
 | Risk | Tests | What they pin |
 |---|---|---|
 | Concurrency | 9 (6 stress) | Last unit through nginx: exactly one 201. Many concurrent reserves never oversell. A waiting UPDATE re-checks after the other tx commits, and proceeds after it rolls back. 5 lost races store a 409. Both sweepers racing new reserves on the same buckets: no deadlock. Three pinned Postgres lock facts that the sharding relies on. |
-| Money | 8 | Charged → sold and shipped. Declined → stock back to the exact prior level, no shipments. Unknown → charged → CONFIRMED, holding stock past expiry. Timeout-not-charged re-charges with the same key. `late_record` is never released before the charge lands. Unknown too long → MANUAL_REVIEW with stock held. A refused release → MANUAL_REVIEW once. 300 concurrent express checkouts with random PSP outcomes. |
-| Crash and recovery | 11 (1 stress) | `kill -9` at each of the 7 `CRASH_AT` points: the other replica finishes, with one charge per CONFIRMED order and no refunded order CONFIRMED. Both replicas recovering the same parked sagas: each transition happens once. The pool is not held across PSP calls. A stale owner on the same replica is fenced by its token. nginx follows a replica that comes back on a new IP. |
+| Money | 8 | Charged → sold and shipped. Declined → stock back to the exact prior level, no shipments. Unknown → charged → CONFIRMED, holding stock past expiry. Timeout-not-charged → PAYMENT_UNKNOWN, then the PSP settles it NOT_CHARGED → PAYMENT_FAILED: stock back to the exact prior level, no shipments, no charge, 402 on replay. `late_record` is never released before the charge lands. Unknown too long → MANUAL_REVIEW with stock held. A refused release → MANUAL_REVIEW once. 300 concurrent express checkouts with random PSP outcomes. |
+| Crash and recovery | 13 (1 stress) | `kill -9` at each of the 7 `CRASH_AT` points: the other replica finishes, with one charge per CONFIRMED order and no refunded order CONFIRMED. `after_psp_response` also runs with a timed-out charge the PSP never makes: the other replica ends PAYMENT_FAILED. A replica killed right after persisting PAYMENT_UNKNOWN: the other ends PAYMENT_FAILED with the stock released and no charge. Both replicas recovering the same parked sagas: each transition happens once. The pool is not held across PSP calls. A stale owner on the same replica is fenced by its token. nginx follows a replica that comes back on a new IP. |
 | Ordering and idempotency | 17 (2 stress) | Concurrent same key: one reservation, one order. A reordered cart is the same request. Other body → 422, no key → 400. A replayed 409 stays 409 after stock arrives. A blocked duplicate gets the winner's answer, or takes over after a rollback. A duplicate in flight gets the same order_id. A second key on an ordered reservation → 409 with the first order. Express reserve runs under its own key scope. A hold expires with no API call (10 → 7/3 → 10/0). The sweeper never releases IN_CHECKOUT. One corrupt reservation does not stall expiry. |
 | Allocator | 13 | The W1/S7/W2 example, with safety stock keeping S7 out. Hypothesis, 400 cases: equal to brute force on the full key (shipments, distance, node ids), ties included. Hypothesis, 400 cases: never worse than greedy, and `bound_hit` is truthful. Hypothesis, 200 cases: deterministic. An adversarial cart returns within budget. The explanation API end to end. |
 | Sharding | 15 (3 stress) | 500 concurrent reserves on 8 shards keep every invariant. A qty larger than any one shard is taken across shards. 1 unit in 8 shards → one winner. Sell, decline and expiry touch exactly the recorded shards. Rebalance is idempotent, keeps rows that hold reserved or sold, and moves only `available` under concurrent reserves. |
@@ -406,7 +412,7 @@ Test-only switches. All are ignored unless the replicas run with `TEST_MODE=1`, 
 - **False OUT_OF_STOCK.** A reserve that loses 5 races in a row answers 409, even if some stock may remain. Measured: 3 of 4,500 OUT_OF_STOCK answers in the full run (0.07%), 2 of 534 in the fast run. Each one is logged as `out_of_stock_after_lost_races`. A rebalance from 1 to N shards that races a reserve can cause the same bounded false 409.
 - **Shrinking shards.** After a shrink, a release or expiry returns stock to the shard recorded in `reservation_lines`. That can be a retired shard. The stock stays sellable, because reserves read every row of the pair, but the even spread is gone until the next rebalance.
 - **Express retry after the TTL.** An express checkout retried after the TTL gets `409 RESERVATION_EXPIRED` when the first attempt reserved but never reached Tx A (e.g. it crashed in between). The retry replays the stored reservation, which has expired by then. The client needs a new key.
-- **Slow takeovers, about 27 s.** In the full run the slowest takeover finished 15.2 s after the kill: the 15 s lease, then a re-charge. A separate experiment measured the slow path at 27.3 s. The replica dies after persisting PAYMENT_PENDING, before charging. The lease runs out (15 s). Recovery finds no charge and re-charges, but the PSP is slow and the 2 s timeout fires (17 s). The saga parks for the clamped maximum of 10 s, because its first charge was over 10 s ago. The next lookup finds CHARGED. Each further answer that is not definite parks it for up to 10 s more. Once 120 s have passed since the first charge, the saga goes to MANUAL_REVIEW.
+- **Slow takeovers, about 27 s.** In the full run the slowest takeover finished 15.9 s after the order was created: the 15 s lease, then a re-charge. A separate experiment measured the slow path at 27.3 s. The replica dies after persisting PAYMENT_PENDING, before charging. The lease runs out (15 s). Recovery finds no charge and re-charges, but the PSP is slow and the 2 s timeout fires (17 s). The saga parks for the clamped maximum of 10 s, because its first charge was over 10 s ago. The next lookup finds CHARGED. Each further answer that is not definite parks it for up to 10 s more. Once 120 s have passed since the first charge, the saga goes to MANUAL_REVIEW.
 - **A refund that keeps failing** parks in REFUNDING and retries with no limit. Only the harness's "non-terminal for over 6 min" check flags it.
 - **Hot-SKU gains are lower bounds.** At 8 shards the load sender, one Python process, ran at ~100% of a core in both modes. The row lock is no longer the queue (4.4 sessions waiting, down from 18.3).
 - **Allocator optimality.** The result is proven optimal only when `bound_hit` is false and no line needed a split. Split lines are filled nearest-first, on a best-effort basis. The result is never worse than greedy.

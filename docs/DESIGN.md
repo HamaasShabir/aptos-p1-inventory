@@ -2,55 +2,50 @@
 
 ## 1. Problem and hard core
 
-The retailer's reservation and allocation engine reserves inventory across warehouses and stores, allocates orders to minimise shipments, and completes checkout safely across two application replicas.
+The retailer's reservation and allocation engine reserves inventory, allocates orders to minimise shipments, and completes checkout safely across two application replicas.
 
-- No oversell: concurrent reservations must never sell more than the available stock, even across replicas.
-- Payment is external: checkout is a saga, with guarded state transitions and compensating refunds where necessary.
-- Unknown payment outcomes: a timeout does not prove that a charge failed; stock must remain held until the outcome is resolved.
-- Allocation is a set-cover problem: choosing the nearest node independently for each line can split an order unnecessarily.
+- No oversell: concurrent reservations must never sell more than the available stock.
+- Unknown payment outcomes: a timeout does not prove that a charge failed.
+- Checkout is a saga across an external payment provider: a crash at any step must be resumable, and every failure must undo exactly what was done before it.
+- Allocation is a set-cover problem: choosing the nearest node for each line can split an order.
 
 ## 2. Assumptions
 
 - The system operates in one region and one currency: INR, stored as integer paise.
-- Distances use haversine calculations and are rounded to integer metres for comparisons; the API reports kilometres.
 - In-store POS sales are out of scope. Safety stock is reserved for those sales.
 - The payment provider supports idempotency keys, status lookup by key, and idempotent refunds.
-- Carts contain 1–30 lines, and each SKU has a fixed price.
 - Clients retry failed POST requests with the same Idempotency-Key.
 
 ## 3. Components
 
-- Client and nginx: clients send requests through nginx on port 8080; nginx round-robins across the replicas and does not retry POST requests.
-- app1 and app2: two FastAPI replicas run the API, reservation-expiry sweeper, and saga-recovery worker.
-- Postgres 16: the single shared source of truth for inventory, reservations, orders, idempotency records, and saga state.
-- mock_payment: an external-PSP stand-in on port 9000, with idempotent charge and refund operations plus charge-status lookup.
-- migrate: a one-shot service applies migrations before either application replica starts.
-
 ```mermaid
 flowchart LR
     client[Client] --> nginx["nginx :8080<br/>round robin, no POST retry"]
-    nginx --> app1["app1<br/>API + expiry sweeper + saga recovery"]
-    nginx --> app2["app2<br/>API + expiry sweeper + saga recovery"]
-    app1 --> pg[("Postgres 16")]
+    nginx --> app1["app1 (FastAPI)<br/>API + expiry sweeper + saga recovery"]
+    nginx --> app2["app2 (FastAPI)<br/>API + expiry sweeper + saga recovery"]
+    app1 --> pg[("Postgres 16<br/>single source of truth")]
     app2 --> pg
     app1 --> psp["mock_payment :9000"]
     app2 --> psp
-    migrate["migrate (one-shot)"] --> pg
+    migrate["migrate (one-shot,<br/>before the replicas start)"] --> pg
 ```
 
 The saga state diagram and the full architecture diagram are in the README.
 
 ## 4. Data model and invariants
 
-Buckets contain sellable stock only. Safety stock lives in stock_meta, outside the buckets, so an online reservation cannot consume it. For example, if S7 has 3 units on hand and 2 are safety stock, only 1 unit enters the sellable buckets.
+| Table | Holds |
+|---|---|
+| nodes, skus | fulfilment-node coordinates and SKU prices |
+| stock_meta | safety stock, initial sellable quantity, and shard count |
+| stock_buckets | per-shard available, reserved, and sold quantities |
+| reservations, reservation_lines | reservation state and the exact node, shard, and quantity held |
+| orders, sagas, saga_log | checkout state, ownership/lease, and an audit trail |
+| shipments, shipment_lines | the nodes and quantities used to fulfil confirmed orders |
+| idempotency_keys | stored request hashes and responses |
+| allocation_decisions | the chosen nodes, rejected alternatives, and greedy baseline |
 
-For each (sku, node), the sum across shards must always satisfy:
-
-```
-SUM(available + reserved + sold) = initial_sellable
-```
-
-That total alone is not enough to detect every accounting error. Each bucket is also checked against its reservation lines: reserved must equal the quantities in HELD and IN_CHECKOUT reservations, while sold must equal the quantities in CONSUMED reservations. These checks catch double releases and double sells that could leave the overall sum looking valid.
+Safety stock lives in stock_meta, outside the buckets, so an online reservation cannot consume it. For each (sku, node), the sum across shards must always satisfy `SUM(available + reserved + sold) = initial_sellable`. Each bucket is also checked against its reservation lines: reserved must equal the quantities in HELD and IN_CHECKOUT reservations, while sold must equal the quantities in CONSUMED reservations.
 
 ## 5. No oversell
 
@@ -66,104 +61,80 @@ WHERE sku = $1
   AND available >= $4;
 ```
 
-Under PostgreSQL READ COMMITTED, concurrent writers to the same row are serialised by the row lock. If one transaction commits while another is waiting, PostgreSQL re-evaluates the WHERE condition against the updated row version; if the first writer rolls back instead, the waiting update proceeds on the original row. Only one transaction can therefore take the last unit, and CHECK (available >= 0) is a database backstop. If the update affects zero rows, the reservation transaction rolls back and retries from a fresh inventory snapshot, up to five attempts.
+Under READ COMMITTED, if one transaction commits while another is waiting, PostgreSQL re-evaluates the WHERE condition against the updated row version; if the first writer rolls back instead, the waiting update proceeds on the original row. Only one transaction can therefore take the last unit, and CHECK (available >= 0) is a database backstop.
 
-The allocator's inventory snapshot is advisory; the conditional update is the final authority. Every bucket writer—reserve, release, sell, sweeper, or rebalance—locks buckets in the same sorted order: (sku, node_id, shard), with the sort done in Python. Batch writers aggregate their changes per bucket before applying them in that order. This consistent lock order, with reservation rows always locked before buckets, prevents cycles between transactions. Stock decrements are delayed until as late as possible in the transaction to keep hot-row locks short. The design needs neither a global lock nor SERIALIZABLE isolation.
+Every bucket writer locks buckets in sorted order: (sku, node_id, shard). This consistent lock order, with reservation rows always locked before buckets, prevents cycles between transactions.
 
 ## 6. Idempotency
 
-Idempotency is scoped to (endpoint, key), so the same key can be used independently on different endpoints. The request hash is SHA-256 over canonical JSON: object keys are sorted, cart lines are sorted by SKU, quantities are integers, and coordinates are rounded to six decimal places. Reordering the same cart therefore produces the same hash; reusing a key with a different body returns 422.
+The request hash is SHA-256 over canonical JSON, so reordering the same cart produces the same hash; reusing a key with a different body returns 422.
 
-For reservations, the idempotency row is written in the same transaction as the endpoint's effects. A concurrent duplicate blocks on the unique index. Once the first transaction commits, the duplicate rolls back and reads the stored response in a new transaction rather than repeating the operation. Rejections such as 409 OUT_OF_STOCK are stored too, so replaying one returns the same response.
-
-Checkout writes the key as IN_PROGRESS in Tx A and stores the final answer in the same transaction as the terminal saga transition. A duplicate that finds the key IN_PROGRESS polls for up to 10 seconds. If checkout is still running, it returns 202 with the same order_id; it never creates another order. Idempotency keys are retained indefinitely in this version.
+For reservations, the idempotency row is written in the same transaction as the endpoint's effects. Checkout writes the key as IN_PROGRESS in Tx A and stores the final answer in the same transaction as the terminal saga transition. A duplicate that finds the key IN_PROGRESS returns 202 with the same order_id.
 
 ## 7. Checkout saga
 
-Checkout first claims the idempotency key, moves the reservation from HELD to IN_CHECKOUT if it has not expired, and creates the order and saga in one transaction (Tx A). The saga then advances through these steps:
+Checkout first moves the reservation from HELD to IN_CHECKOUT and creates the order and saga in one transaction (Tx A).
 
 | Current step | Action | Result |
 |---|---|---|
-| RESERVED | Persist PAYMENT_PENDING, renew the lease, and charge using order_id as the PSP key | PAID, PAYMENT_DECLINED (which releases the reservation), or PAYMENT_UNKNOWN and park |
-| PAYMENT_PENDING / PAYMENT_UNKNOWN | Look up the charge; re-charge with the same key only if lookup says NOT_FOUND | PAID, PAYMENT_DECLINED, park again, or MANUAL_REVIEW |
-| PAID | In one transaction, consume the reservation, move reserved to sold, create shipments, and confirm | CONFIRMED; if a sell guard fails, move to REFUNDING |
-| REFUNDING | Refund through the PSP, then release the reservation with a guarded update | FAILED_REFUNDED, or park and retry if refunding fails |
+| RESERVED | Persist PAYMENT_PENDING and charge using order_id as the PSP key | PAID, PAYMENT_DECLINED (releases the reservation), or PAYMENT_UNKNOWN and park |
+| PAYMENT_PENDING / PAYMENT_UNKNOWN | Look up the charge; re-charge only if lookup says NOT_FOUND | PAID, PAYMENT_DECLINED, PAYMENT_FAILED (NOT_CHARGED), park again, or MANUAL_REVIEW |
+| PAID | In one transaction, consume the reservation, move reserved to sold, and confirm | CONFIRMED; if a sell guard fails, REFUNDING |
+| REFUNDING | Refund through the PSP, then release the reservation | FAILED_REFUNDED, or park and retry |
 
-Every state change goes through transition(). It updates the saga only when the expected step and current owner token match, updates the order status, and appends to saga_log in the same transaction. A terminal transition also stores the final HTTP response in the idempotency row.
+Every state change goes through transition(), which updates the saga only when the expected step and current owner token match, updates the order status, and appends to saga_log in the same transaction.
 
-Every claim gets a fresh owner token (Tx A, each recovery claim, waking a parked saga). This token is a fencing token: if a stale coroutine tries to write after another worker has taken ownership, its guarded update affects zero rows and it must stop. SKIP LOCKED distributes work but is not the ownership guarantee.
+Every claim gets a fresh owner token, which is a fencing token: if a stale coroutine tries to write after another worker has taken ownership, its guarded update affects zero rows and it must stop.
 
-When the saga cannot safely proceed, it uses PARK: set owner = NULL and move lease_until forward by the elapsed time since the first PSP attempt, clamped to 1–10 seconds. The handler returns 202, and a recovery worker picks the saga up later. The reservation remains IN_CHECKOUT, so the expiry sweeper cannot release its stock.
-
-No database connection or transaction is held during a PSP call. The saga persists its state and releases the connection before calling the provider, then reacquires a connection to record the result. The lease is renewed immediately before the call and is set to outlast the payment timeout.
+When the payment result is unknown, the saga parks: it clears the owner and sets a short backoff (1–10 s), the handler returns 202, and a recovery worker continues later. The reservation remains IN_CHECKOUT, so the expiry sweeper cannot release its stock. No database connection is held during a PSP call.
 
 ## 8. Payment unknown
 
-A payment timeout can happen after the provider has charged the customer but before the application receives the answer. Releasing inventory at that point could allow the units to be resold while the original customer is still charged. The saga therefore records PAYMENT_UNKNOWN, parks, and keeps the reservation held.
+Recovery queries the provider by order_id. CHARGED advances to PAID; DECLINED moves to PAYMENT_DECLINED; NOT_CHARGED (the provider got the request and did not charge) releases the stock and fails with PAYMENT_FAILED. NOT_FOUND is never a reason to release: the original request may still be in flight, so recovery reissues the charge with the same idempotency key, allowing the provider to deduplicate it and return the definitive outcome.
 
-Recovery queries the provider by order_id. CHARGED advances to PAID; DECLINED releases the reservation; PENDING parks again. NOT_FOUND is not treated as proof of failure: the original request may still be in flight or not yet recorded. Recovery reissues the charge with the same idempotency key, allowing the provider to deduplicate it and return the definitive outcome.
-
-If the result remains unresolved more than 120 seconds after the first attempt, the saga enters MANUAL_REVIEW. Stock stays held. A definite CHARGED or DECLINED result is applied even if it arrives after that threshold.
+If the result remains unresolved more than 120 seconds after the first attempt, the saga enters MANUAL_REVIEW and stock stays held.
 
 ## 9. Crash recovery
 
-The database stores everything needed to resume checkout: the saga step, owner token, lease, first PSP-attempt time, and the reservation lines identifying the exact buckets and shards. The PSP charge and refund key is the order_id.
+The database keeps everything needed to resume: the saga step, owner token, lease, and the exact reservation lines, so nothing lives only in memory. Each replica runs a recovery worker every second that claims non-terminal sagas whose lease has expired and resumes from the persisted step. Execution is at-least-once, but effects are protected at each boundary: client requests by Idempotency-Key, database changes by guarded transitions, and PSP charges/refunds by order_id.
 
-Each replica runs a recovery worker every second. It claims non-terminal sagas whose lease has expired, assigns a new owner token and lease, and resumes from the persisted step. A parked saga (owner IS NULL) is also eligible to be picked up.
-
-Execution is at-least-once, but effects are protected at each boundary: client requests by Idempotency-Key, database changes by guarded transitions, and PSP charges/refunds by order_id. Repeating a step is therefore safe; it does not create a second order or charge. Takeovers are recorded in saga_log.
-
-In the full proof run, app1 was killed during load. The other replica took over all 18 of its sagas; all completed, and the slowest takeover took 15.2 seconds. The worst case measured in a separate experiment was 27.3 seconds (15 s lease + 2 s re-charge timeout + 10 s park), against 15.9 seconds without the timeout.
+In the proof run, app1 was killed during load; the other replica took over all 18 of its sagas, and the slowest took 15.9 seconds. In a separate experiment where the re-charge also timed out, the worst case was 27.3 seconds (15 s lease + 2 s timeout + 10 s park).
 
 ## 10. Allocation
 
-Choosing the nearest node independently for each cart line is a greedy decision. It can create several shipments even when a farther node can fulfil the whole cart in one shipment. In the README walkthrough, greedy selects S7 and W1, while the allocator selects W2 and reduces the plan from two shipments to one.
+Choosing the nearest node per line is greedy and splits orders: in the brief's example greedy picks S7 + W1, while W2 alone ships the whole cart in one shipment. Every candidate plan is compared using one deterministic key, `(shipments, total_distance_metres, sorted_node_ids)`. Lines that no single node can fulfil are handled in a nearest-first split pre-pass. The search drops dominated nodes and tries 1, 2, 3… shipments in turn, branching first on the line with the fewest candidate nodes.
 
-Every candidate plan is compared using one deterministic key:
+The search is bounded by 50,000 expansions or 25 ms; if either limit is reached, bound_hit is set. The allocator returns the better of the best plan found and the greedy baseline, so it is never worse than greedy. When bound_hit is false and there are no split lines, the result is optimal on the full key.
 
-```
-(shipments, total_distance_metres, sorted_node_ids)
-```
-
-Fewer shipments always wins; ties are broken by total integer metres, then by sorted node IDs. Integer distances avoid floating-point tie ambiguity.
-
-Lines that no single node can fulfil are handled in a nearest-first split pre-pass.
-
-The search is bounded by 50,000 expansions or 25 ms. If either limit is reached, bound_hit is set and the allocator returns the better of the best plan found and the greedy baseline. It is therefore never worse than greedy on the comparison key. When bound_hit is false and there are no split lines, the result is optimal on the full key. Split-line carts remain best-effort because the pre-pass is greedy.
-
-The full benchmark reduced split shipments from 87.6% to 1.6% on random carts (and from 86.8% to 0.0% on split-prone carts).
+The full benchmark reduced split shipments from 87.6% to 1.6% on random carts.
 
 ## 11. Hot-SKU sharding
 
-A hot (sku, node) pair can spread its sellable stock across multiple bucket rows. Eight shards provide eight independent row-lock queues, reducing contention on a single hot row. The allocator still sees the total available quantity across all shards, while reservation lines record the exact shard used.
-
-A sharded reservation follows three stages:
+A hot (sku, node) pair can spread its sellable stock across multiple bucket rows. Eight shards provide eight independent row-lock queues.
 
 1. Probe: try a randomly selected free shard with SKIP LOCKED. This stage does not wait.
-2. Targeted wait: if the probe misses, try one randomly selected shard that appears to have enough stock. This may wait, but waits on only that row.
-3. Fallback: if that misses, lock all shards in shard order and take the required quantity across them.
+2. Targeted wait: if the probe misses, try one randomly selected shard.
+3. Fallback: if that misses, lock all shards in shard order and take the required quantity.
 
-The savepoint detail matters: in PostgreSQL, a conditional UPDATE or SKIP LOCKED probe whose re-check fails can still retain its row lock until the transaction ends. Only ROLLBACK TO SAVEPOINT releases locks acquired after that savepoint. Each failed probe/wait therefore rolls back to its savepoint before the next stage, ensuring the targeted wait and fallback start without stray locks and preserving the global lock order.
+In PostgreSQL, a conditional UPDATE or SKIP LOCKED probe whose re-check fails can still retain its row lock until the transaction ends. Each failed probe/wait therefore rolls back to its savepoint before the next stage.
 
-Measured with one versus eight shards, throughput improved 35% through nginx (629 to 851 reservations/s) and 48% without the HTTP layer (1,273 to 1,882 reservations/s). These are lower-bound measurements: the sender process reached a full CPU core. The HTTP p95 also improved from 2,843 ms to 2,088 ms.
+Measured with one versus eight shards, throughput improved 33% through nginx (656 to 874 reservations/s) and 55% without HTTP. Both are lower bounds, because the load sender used a full CPU core.
 
 ## 12. Failure modes
 
 | Failure | Handling |
 |---|---|
-| Two replicas reserve the last unit | The conditional bucket update serialises the writers; only one can succeed. |
-| Reservation expires during checkout | The row lock orders checkout against the sweeper; only one can move the reservation out of HELD. |
-| Replica dies during a saga | Its lease expires; the other replica claims the saga and resumes from the stored step. |
-| Replica is slow but alive (lease expires) | The fencing token makes its next guarded write affect zero rows, so it stops; PSP calls are idempotent by order_id. |
-| PSP times out or returns an uncertain result | Keep stock held, park the saga, and resolve by lookup or same-key re-charge. |
-| Payment is declined | Release the reservation only if the guarded IN_CHECKOUT to RELEASED update succeeds. |
-| Sell guard fails after payment | Roll back the sell transaction, enter REFUNDING, and compensate through an idempotent refund. |
-| DB error or restart after payment | The saga stops and keeps its step, and recovery retries; a transient error never triggers a refund. |
-| Refund fails or remains unavailable | Keep the saga parked in REFUNDING; recovery retries the idempotent refund. |
-| Stock accounting does not match during release/refund | Enter MANUAL_REVIEW, keep stock held, and log the error rather than retrying blindly. |
+| Two replicas reserve the last unit | The conditional bucket update serialises the writers. |
+| Reservation expires during checkout | The row lock orders checkout against the sweeper. |
+| Replica dies during a saga | The other replica resumes from the stored step. |
+| Replica is slow but alive | Its next guarded write affects zero rows, so it stops. |
+| PSP times out | Keep stock held and park. |
+| Payment declined or not charged | Guarded release; PAYMENT_DECLINED or PAYMENT_FAILED. |
+| Sell guard fails after payment | Enter REFUNDING and compensate through an idempotent refund. |
+| DB error or restart after payment | Recovery retries; a transient error never triggers a refund. |
 
 ## 13. Left out on purpose, and remaining risk
 
 Returns, customer cancellations, replenishment, carrier integration, multi-region operation, and tax are out of scope.
 
-The design still depends on the PSP honouring its idempotency contract. After five lost reservation races, a cart can receive a false OUT_OF_STOCK; the full run observed three such cases out of 4,500. Finally, a single Postgres primary remains the throughput ceiling.
+The design still depends on the PSP honouring its idempotency contract. After five lost reservation races, a cart can receive a false OUT_OF_STOCK. A single Postgres primary remains the throughput ceiling.

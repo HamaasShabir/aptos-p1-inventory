@@ -19,7 +19,7 @@ SEED = int(os.getenv("SEED", "42"))
 app = FastAPI()
 rng = random.Random(SEED)
 lock = asyncio.Lock()
-charges = {}    # key -> {"status": "CHARGED" | "DECLINED", "amount_minor": int}
+charges = {}    # key -> {"status": "CHARGED" | "DECLINED" | "NOT_CHARGED", "amount_minor": int}
 in_flight = {}  # key -> {"task": Task, "outcome": str, "amount_minor": int}
 refunds = {}    # key -> refunded amount_minor
 
@@ -61,15 +61,22 @@ async def process(key: str, amount_minor: int, outcome: str) -> tuple[int, dict]
             await asyncio.sleep(TIMEOUT_SLEEP_S)
         elif outcome == "timeout_not_charged":
             await asyncio.sleep(TIMEOUT_SLEEP_S)
-            # Nothing is recorded, so a later charge with this key is a fresh attempt.
-            return 504, {"key": key, "status": "NOT_CHARGED"}
+            # Settled as failed: a lookup now says NOT_CHARGED (PENDING until here), and a
+            # later charge with this key replays this failure instead of charging.
+            await record(key, "NOT_CHARGED", amount_minor)
         elif outcome == "late_record":
             await asyncio.sleep(LATE_RECORD_DELAY_S)
             await record(key, "CHARGED", amount_minor)
-        return 200, {"key": key, **charges[key]}
+        return answer(key)
     finally:
         async with lock:
             in_flight.pop(key, None)  # a /reset may already have cleared it
+
+
+def answer(key: str) -> tuple[int, dict]:
+    """The reply to a charge with this key, once it is recorded: the same every time."""
+    entry = charges[key]
+    return (504 if entry["status"] == "NOT_CHARGED" else 200), {"key": key, **entry}
 
 
 def status_of(key: str) -> str:
@@ -112,7 +119,8 @@ async def create_charge(
         if key in in_flight:
             task = in_flight[key]["task"]
         elif key in charges:
-            return {"key": key, **charges[key]}
+            code, result = answer(key)
+            return JSONResponse(result, status_code=code)
         else:
             outcome = x_force_outcome or FORCE_OUTCOME or random_outcome()
             task = asyncio.create_task(process(key, body.amount_minor, outcome))

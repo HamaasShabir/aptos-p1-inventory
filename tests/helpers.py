@@ -87,7 +87,7 @@ def events(lines: list[str]) -> list[dict]:
 # ---------------------------------------------------------------- checkout
 
 PAYMENT_URL = os.getenv("PAYMENT_URL", datagen.DEFAULT_PAYMENT_URL)
-TERMINAL = ("CONFIRMED", "PAYMENT_DECLINED", "FAILED_REFUNDED", "MANUAL_REVIEW")
+TERMINAL = ("CONFIRMED", "PAYMENT_DECLINED", "PAYMENT_FAILED", "FAILED_REFUNDED", "MANUAL_REVIEW")
 
 
 async def checkout(client, key, body, outcome=None, sell_fail=False):

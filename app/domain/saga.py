@@ -24,7 +24,9 @@ from app.domain import idempotency, inventory, payment_client
 from app.domain.inventory import BucketPick
 
 ENDPOINT = "checkout"  # idempotency scope
-TERMINAL = ("CONFIRMED", "PAYMENT_DECLINED", "FAILED_REFUNDED", "MANUAL_REVIEW")
+TERMINAL = ("CONFIRMED", "PAYMENT_DECLINED", "PAYMENT_FAILED", "FAILED_REFUNDED", "MANUAL_REVIEW")
+# Definite PSP answers that mean no money moved: release the stock and end here.
+RELEASE_ON = {"DECLINED": "PAYMENT_DECLINED", "NOT_CHARGED": "PAYMENT_FAILED"}
 # For SQL text: the same list as the partial index sagas_open_lease, so that index applies.
 TERMINAL_SQL = "(" + ", ".join(f"'{step}'" for step in TERMINAL) + ")"
 log = logging.getLogger("saga")
@@ -84,6 +86,8 @@ def final_response(order_id: uuid.UUID, step: str) -> tuple[int, dict]:
         return 201, body
     if step == "PAYMENT_DECLINED":
         return 402, body
+    if step == "PAYMENT_FAILED":
+        return 402, {"code": "PAYMENT_FAILED", **body}
     if step == "FAILED_REFUNDED":
         return 409, {"code": "FAILED_REFUNDED", **body}
     return 202, body  # still running, parked, or MANUAL_REVIEW
@@ -265,7 +269,7 @@ async def _reserved(pool: asyncpg.Pool, saga: Saga) -> tuple[str, bool]:
 
 
 async def _resolve_payment(pool: asyncpg.Pool, saga: Saga, step: str) -> tuple[str, bool]:
-    """Ask the PSP what happened. Never release stock unless the PSP says DECLINED."""
+    """Ask the PSP what happened. Release stock only on a definite DECLINED or NOT_CHARGED."""
     await _heartbeat(pool, saga, step)
     outcome, via = await payment_client.get_charge(saga.order_id), "lookup"
     if outcome == "NOT_FOUND":
@@ -279,7 +283,8 @@ async def _resolve_payment(pool: asyncpg.Pool, saga: Saga, step: str) -> tuple[s
 async def _apply_outcome(
     pool: asyncpg.Pool, saga: Saga, step: str, outcome: str, via: str
 ) -> tuple[str, bool]:
-    """CHARGED -> PAID, DECLINED -> release; anything else is still unknown.
+    """CHARGED -> PAID; DECLINED or NOT_CHARGED -> release (RELEASE_ON); anything else is
+    still unknown.
 
     via (charge, lookup or recharge) is only recorded, so saga_log shows how we learned it.
     """
@@ -288,18 +293,19 @@ async def _apply_outcome(
             await transition(conn, saga.order_id, step, "PAID", saga.owner, {"psp": outcome, "via": via})
         crash_point("after_paid")
         return "PAID", False
-    if outcome == "DECLINED":
+    if outcome in RELEASE_ON:
+        final = RELEASE_ON[outcome]
         try:
             async with db.transaction(pool) as conn:
                 released = await _release_if_in_checkout(conn, saga.reservation_id)
                 await transition(
-                    conn, saga.order_id, step, "PAYMENT_DECLINED", saga.owner,
+                    conn, saga.order_id, step, final, saga.owner,
                     {"psp": outcome, "via": via, "stock_released": released},
-                    final_response(saga.order_id, "PAYMENT_DECLINED"),
+                    final_response(saga.order_id, final),
                 )
         except StockMismatch as mismatch:
             return await _manual_review(pool, saga, step, {"psp": outcome, "via": via}, mismatch)
-        return "PAYMENT_DECLINED", False
+        return final, False
     return await _unresolved(pool, saga, step, outcome, via)
 
 

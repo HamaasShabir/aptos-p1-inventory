@@ -33,7 +33,7 @@ import httpx
 
 from harness.datagen import DEFAULT_BASE_URL, DEFAULT_DB_URL, DEFAULT_PAYMENT_URL
 
-TERMINAL = "('CONFIRMED', 'PAYMENT_DECLINED', 'FAILED_REFUNDED', 'MANUAL_REVIEW')"
+TERMINAL = "('CONFIRMED', 'PAYMENT_DECLINED', 'PAYMENT_FAILED', 'FAILED_REFUNDED', 'MANUAL_REVIEW')"
 SAMPLE_ROWS = 5
 
 # What the lines say each bucket must hold, to compare with what it does hold.
@@ -92,6 +92,7 @@ STOCK_CHECKS = [
         WHERE r.status IS DISTINCT FROM CASE o.status
             WHEN 'CONFIRMED' THEN 'CONSUMED'
             WHEN 'PAYMENT_DECLINED' THEN 'RELEASED'
+            WHEN 'PAYMENT_FAILED' THEN 'RELEASED'
             WHEN 'FAILED_REFUNDED' THEN 'RELEASED'
             ELSE 'IN_CHECKOUT'
         END
@@ -197,7 +198,8 @@ async def fetch_charges(payment_url: str) -> list[dict]:
 
 
 async def payment_checks(conn: asyncpg.Connection, charges: list[dict]) -> list[tuple[str, list]]:
-    """DoD #2: every charge maps to one CONFIRMED order or was refunded, and back."""
+    """DoD #2: every charge maps to one CONFIRMED order or was refunded, and back; a
+    PAYMENT_FAILED order was never charged and never shipped."""
     orders = {str(row["id"]): row for row in await conn.fetch("SELECT id, status, amount_minor FROM orders")}
     status_of = {order_id: row["status"] for order_id, row in orders.items()}
     charged = {c["key"]: c for c in charges if c["status"] == "CHARGED"}
@@ -219,10 +221,19 @@ async def payment_checks(conn: asyncpg.Connection, charges: list[dict]) -> list[
         for key, c in charged.items()
         if key in orders and c["amount"] != orders[key]["amount_minor"]
     ]
+    # The PSP said NOT_CHARGED and the stock went back: no money may have moved, and
+    # nothing may have shipped.
+    shipped = {str(row["order_id"]) for row in await conn.fetch("SELECT DISTINCT order_id FROM shipments")}
+    failed_but_charged_or_shipped = [
+        {"order_id": order_id, "charge": charged.get(order_id), "shipped": order_id in shipped}
+        for order_id, status in status_of.items()
+        if status == "PAYMENT_FAILED" and (order_id in charged or order_id in shipped)
+    ]
     return [
         ("every CHARGED charge: one CONFIRMED order, or refunded", charge_without_order),
         ("every CONFIRMED order: exactly one unrefunded charge", confirmed_without_charge),
         ("every charge is for the order's amount", wrong_amount),
+        ("every PAYMENT_FAILED order: no charge, no shipments", failed_but_charged_or_shipped),
     ]
 
 
@@ -279,7 +290,8 @@ async def totals(db_url: str, payment_url: str) -> dict[int, str]:
         1: f"{stock['skus']} SKUs, {stock['pairs']} (sku,node): sold {stock['sold']} + reserved"
            f" {stock['reserved']} + available {stock['available']}",
         2: f"safety stock kept by construction (buckets hold sellable stock only; row 1 checks the totals);"
-           f" {sum(count.values())} orders, {count.get('CONFIRMED', 0)} CONFIRMED;"
+           f" {sum(count.values())} orders, {count.get('CONFIRMED', 0)} CONFIRMED,"
+           f" {count.get('PAYMENT_FAILED', 0)} PAYMENT_FAILED;"
            f" {len(charged)} charges, {sum(c['refunded'] for c in charged)} refunded",
         4: f"MANUAL_REVIEW {count.get('MANUAL_REVIEW', 0)}",
     }

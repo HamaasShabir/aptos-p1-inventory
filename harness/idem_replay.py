@@ -27,7 +27,9 @@ import httpx
 
 from harness import datagen, load_checkout
 
-CODE_OF_FINAL_STATE = {"CONFIRMED": 201, "PAYMENT_DECLINED": 402, "FAILED_REFUNDED": 409, "MANUAL_REVIEW": 202}
+CODE_OF_FINAL_STATE = {
+    "CONFIRMED": 201, "PAYMENT_DECLINED": 402, "PAYMENT_FAILED": 402, "FAILED_REFUNDED": 409, "MANUAL_REVIEW": 202,
+}
 
 COUNTS_SQL = """
     SELECT (SELECT count(*) FROM orders) AS orders,

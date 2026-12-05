@@ -93,24 +93,34 @@ async def test_timeout_charged_holds_stock_past_expiry_then_confirms(client, poo
     assert await bucket(pool, "A", "N1") == (8, 0, 2)
 
 
-async def test_timeout_not_charged_recharges_with_the_same_key(client, pool, load, psp_default):
+async def test_timeout_not_charged_releases_the_stock_and_fails(client, pool, load, psp_default):
+    """The charge times out; the PSP says PENDING, then settles it as NOT_CHARGED. That is
+    definite: release the stock and end PAYMENT_FAILED, never re-charge."""
     await load(warehouses(1), skus("A"), [("A", "N1", 0, 10)])
-    await psp_default("charge")
+    await psp_default("charge")  # a re-charge would succeed, so this test would see one
+    await _reserved(client, [("A", 3)])  # someone else's hold stays untouched
+    before = await bucket(pool, "A", "N1")
     reservation = await _reserved(client)
+    key, body = str(uuid.uuid4()), {"reservation_id": reservation}
 
-    response = await checkout(client, str(uuid.uuid4()), {"reservation_id": reservation}, "timeout_not_charged")
-    assert response.status_code == 202
+    response = await checkout(client, key, body, "timeout_not_charged")
+    assert (response.status_code, response.json()["status"]) == (202, "PAYMENT_UNKNOWN")
     order_id = response.json()["order_id"]
     await wait_settled(pool)
 
-    assert await order_status(pool, order_id) == "CONFIRMED"
-    # PENDING while the first attempt was in flight, then NOT_FOUND, then a same-key charge.
-    assert {"psp": "CHARGED", "via": "recharge"} in await details(pool, order_id)
+    assert await order_status(pool, order_id) == "PAYMENT_FAILED"
     steps = [to for _, to, _ in await transitions(pool, order_id)]
-    assert "PAYMENT_DECLINED" not in steps and "REFUNDING" not in steps
-    assert await status_of(pool, reservation) == "CONSUMED"
-    charge = await psp_charge(order_id)
-    assert (charge["status"], charge["refunded"]) == ("CHARGED", False)
+    assert steps == ["RESERVED", "PAYMENT_PENDING", "PAYMENT_UNKNOWN", "PAYMENT_FAILED"]
+    assert {"psp": "NOT_CHARGED", "via": "lookup", "stock_released": True} in await details(pool, order_id)
+    assert await bucket(pool, "A", "N1") == before == (7, 3, 0)
+    assert await status_of(pool, reservation) == "RELEASED"
+    assert await pool.fetchval("SELECT count(*) FROM shipments") == 0
+    replayed = await checkout(client, key, body)
+    assert (replayed.status_code, replayed.json()) == (
+        402, {"code": "PAYMENT_FAILED", "order_id": order_id, "status": "PAYMENT_FAILED"}
+    )
+    charges = await fetch_charges(PAYMENT_URL)
+    assert [(c["key"], c["status"], c["refunded"]) for c in charges] == [(order_id, "NOT_CHARGED", False)]
 
 
 async def test_late_record_is_never_released_before_the_charge_lands(client, pool, load, psp_default):
@@ -135,7 +145,9 @@ async def test_late_record_is_never_released_before_the_charge_lands(client, poo
 
 async def test_unknown_for_too_long_goes_to_manual_review_and_keeps_the_stock(client, pool, load, psp_default):
     await load(warehouses(1), skus("A"), [("A", "N1", 0, 10)])
-    await psp_default("timeout_not_charged")  # every charge stays in flight for 10 s, then fails
+    # Every charge stays in flight (PENDING) for 10 s, then settles as NOT_CHARGED; the
+    # saga is made too old long before that.
+    await psp_default("timeout_not_charged")
     reservation = await _reserved(client)
     key, body = str(uuid.uuid4()), {"reservation_id": reservation}
     response = await checkout(client, key, body)
@@ -312,7 +324,7 @@ async def test_300_concurrent_express_checkouts_with_random_psp_outcomes(client,
 
     statuses = Counter(row["status"] for row in await pool.fetch("SELECT status FROM orders"))
     print(f"final order states: {dict(statuses)}")
-    assert set(statuses) <= {"CONFIRMED", "PAYMENT_DECLINED"}
+    assert set(statuses) <= {"CONFIRMED", "PAYMENT_DECLINED", "PAYMENT_FAILED"}
     assert await pool.fetchval("SELECT SUM(reserved) FROM stock_buckets") == 0
     # Every key replays its order's final answer; no new orders appear.
     orders_before = sum(statuses.values())

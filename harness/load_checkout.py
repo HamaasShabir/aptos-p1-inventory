@@ -54,7 +54,7 @@ RETRY_CODES = (502, 503, 504)  # nginx could not get an answer from a replica
 CONNECTIONS_PER_CLIENT = 20
 POLL_INTERVAL_S = 0.5
 POLL_LIMIT_S = 360
-TERMINAL = ("CONFIRMED", "PAYMENT_DECLINED", "FAILED_REFUNDED", "MANUAL_REVIEW")
+TERMINAL = ("CONFIRMED", "PAYMENT_DECLINED", "PAYMENT_FAILED", "FAILED_REFUNDED", "MANUAL_REVIEW")
 FLOWS = ("express", "two_step", "abandoned")
 TWO_STEP_PCT = 20
 ABANDONED_PCT = 10
@@ -122,7 +122,7 @@ def classify(path: str, code: int, body: dict) -> str:
     if code == 201:
         return "HELD" if path == "/reservations" else "CONFIRMED"
     if code == 402:
-        return "PAYMENT_DECLINED"
+        return body["status"]  # PAYMENT_DECLINED or PAYMENT_FAILED
     if code == 202:
         return "PENDING"
     if code == 409 and "code" in body:
